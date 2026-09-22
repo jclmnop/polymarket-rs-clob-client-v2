@@ -22,6 +22,7 @@ use super::traits::MessageParser;
 use crate::auth::Credentials;
 use crate::error::Kind;
 use crate::ws::WithCredentials;
+use crate::ws::config::HeartbeatType;
 use crate::{Result, error::Error};
 
 type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
@@ -234,6 +235,7 @@ where
         parser: &P,
     ) -> Result<()> {
         let (mut write, mut read) = ws_stream.split();
+        let heartbeat_type = config.heartbeat_type;
 
         // Channel to notify heartbeat loop when PONG is received
         let (pong_tx, pong_rx) = watch::channel(Instant::now());
@@ -249,6 +251,9 @@ where
                 Some(msg) = read.next() => {
                     match msg {
                         Ok(Message::Text(text)) if text == "PONG" => {
+                            _ = pong_tx.send(Instant::now());
+                        }
+                        Ok(Message::Pong(payload)) if payload.as_ref() == HeartbeatType::BYTES => {
                             _ = pong_tx.send(Instant::now());
                         }
                         Ok(Message::Text(text)) => {
@@ -301,7 +306,7 @@ where
 
                 // Handle PING requests from heartbeat loop
                 Some(()) = ping_rx.recv() => {
-                    if write.send(Message::Text("PING".into())).await.is_err() {
+                    if write.send(heartbeat_type.ping()).await.is_err() {
                         break;
                     }
                 }
@@ -327,6 +332,9 @@ where
         mut pong_rx: watch::Receiver<Instant>,
     ) {
         let mut ping_interval = interval(config.heartbeat_interval);
+
+        // Sending a heartbeat before subscribing can break the connection
+        ping_interval.tick().await;
 
         loop {
             ping_interval.tick().await;

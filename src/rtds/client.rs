@@ -15,6 +15,7 @@ use crate::rtds::types::response::ChainlinkTwapPrice;
 use crate::types::Address;
 use crate::ws::ConnectionManager;
 use crate::ws::config::Config;
+use crate::ws::config::HeartbeatType;
 use crate::ws::connection::ConnectionState;
 
 /// RTDS (Real-Time Data Socket) client for streaming Polymarket data.
@@ -71,7 +72,8 @@ struct ClientInner<S: State> {
 
 impl Client<Unauthenticated> {
     /// Create a new unauthenticated RTDS client with the specified endpoint and configuration.
-    pub fn new(endpoint: &str, config: Config) -> Result<Self> {
+    pub fn new(endpoint: &str, mut config: Config) -> Result<Self> {
+        config.heartbeat_type = HeartbeatType::ControlFrame;
         let connection = ConnectionManager::new(endpoint.to_owned(), config.clone(), SimpleParser)?;
         let subscriptions = Arc::new(SubscriptionManager::new(connection.clone()));
 

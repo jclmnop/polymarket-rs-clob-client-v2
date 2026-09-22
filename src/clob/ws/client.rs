@@ -18,7 +18,7 @@ use crate::auth::{Credentials, Kind as AuthKind, Normal};
 use crate::error::Error;
 use crate::types::{Address, B256, Decimal, U256};
 use crate::ws::ConnectionManager;
-use crate::ws::config::Config;
+use crate::ws::config::{Config, HeartbeatType};
 use crate::ws::connection::ConnectionState;
 
 /// WebSocket client for real-time market data and user updates.
@@ -84,8 +84,9 @@ impl Client<Unauthenticated> {
     /// channel paths (`/ws/market` or `/ws/user`) are appended automatically.
     ///
     /// The WebSocket connection is established lazily upon the first subscription.
-    pub fn new(endpoint: &str, config: Config) -> Result<Self> {
+    pub fn new(endpoint: &str, mut config: Config) -> Result<Self> {
         let base_endpoint = normalize_base_endpoint(endpoint);
+        config.heartbeat_type = HeartbeatType::Text;
 
         Ok(Self {
             inner: Arc::new(ClientInner {

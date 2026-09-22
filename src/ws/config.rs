@@ -6,12 +6,31 @@
 use std::time::Duration;
 
 use backoff::{ExponentialBackoff, ExponentialBackoffBuilder};
+use tokio_tungstenite::tungstenite::Message;
 
 const DEFAULT_HEARTBEAT_INTERVAL_DURATION: Duration = Duration::from_secs(5);
 const DEFAULT_HEARTBEAT_TIMEOUT_DURATION: Duration = Duration::from_secs(15);
 const DEFAULT_INITIAL_BACKOFF_DURATION: Duration = Duration::from_secs(1);
 const DEFAULT_MAX_BACKOFF_DURATION: Duration = Duration::from_secs(60);
 const DEFAULT_BACKOFF_MULTIPLIER: f64 = 2.0;
+
+#[derive(Debug, Clone, Copy, Default)]
+pub enum HeartbeatType {
+    #[default]
+    Text,
+    ControlFrame,
+}
+
+impl HeartbeatType {
+    pub const BYTES: &[u8] = b"sdk";
+
+    pub fn ping(self) -> Message {
+        match self {
+            HeartbeatType::Text => Message::Text("PING".into()),
+            HeartbeatType::ControlFrame => Message::Ping(Self::BYTES.into()),
+        }
+    }
+}
 
 /// Configuration for WebSocket client behavior.
 #[non_exhaustive]
@@ -23,6 +42,9 @@ pub struct Config {
     pub heartbeat_timeout: Duration,
     /// Reconnection strategy configuration
     pub reconnect: ReconnectConfig,
+    /// Can be ignored. Set automatically internally when creating a connection.
+    /// Overriding manually has no effect.
+    pub heartbeat_type: HeartbeatType,
 }
 
 impl Default for Config {
@@ -31,6 +53,7 @@ impl Default for Config {
             heartbeat_interval: DEFAULT_HEARTBEAT_INTERVAL_DURATION,
             heartbeat_timeout: DEFAULT_HEARTBEAT_TIMEOUT_DURATION,
             reconnect: ReconnectConfig::default(),
+            heartbeat_type: HeartbeatType::Text,
         }
     }
 }
