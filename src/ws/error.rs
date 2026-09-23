@@ -22,6 +22,8 @@ pub enum WsError {
     ConnectionClosed,
     /// Operation timed out
     Timeout,
+    /// The peer did not acknowledge a WebSocket heartbeat before its deadline.
+    HeartbeatTimeout,
     /// Received an invalid or unexpected message
     InvalidMessage(String),
 }
@@ -35,6 +37,9 @@ impl fmt::Display for WsError {
             Self::AuthenticationFailed => write!(f, "WebSocket authentication failed"),
             Self::ConnectionClosed => write!(f, "WebSocket connection closed"),
             Self::Timeout => write!(f, "WebSocket operation timed out"),
+            Self::HeartbeatTimeout => {
+                write!(f, "WebSocket heartbeat timeout: no matching PONG received")
+            }
             Self::InvalidMessage(msg) => write!(f, "Invalid WebSocket message: {msg}"),
         }
     }

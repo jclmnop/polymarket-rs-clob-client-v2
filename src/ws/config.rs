@@ -45,6 +45,9 @@ pub struct Config {
     /// Can be ignored. Set automatically internally when creating a connection.
     /// Overriding manually has no effect.
     pub heartbeat_type: HeartbeatType,
+    /// Stop instead of reconnecting when a normal peer close reports all assets resolved.
+    /// Enabled by the CLOB market client only; user and RTDS channels keep retrying.
+    pub stop_on_market_resolution: bool,
 }
 
 impl Default for Config {
@@ -54,6 +57,7 @@ impl Default for Config {
             heartbeat_timeout: DEFAULT_HEARTBEAT_TIMEOUT_DURATION,
             reconnect: ReconnectConfig::default(),
             heartbeat_type: HeartbeatType::Text,
+            stop_on_market_resolution: false,
         }
     }
 }
@@ -71,6 +75,8 @@ pub struct ReconnectConfig {
     pub max_backoff: Duration,
     /// Multiplier for exponential backoff
     pub backoff_multiplier: f64,
+    /// Reset retry attempts/backoff only after a connection survives this duration.
+    pub reset_after: Duration,
 }
 
 impl Default for ReconnectConfig {
@@ -80,6 +86,7 @@ impl Default for ReconnectConfig {
             initial_backoff: DEFAULT_INITIAL_BACKOFF_DURATION,
             max_backoff: DEFAULT_MAX_BACKOFF_DURATION,
             backoff_multiplier: DEFAULT_BACKOFF_MULTIPLIER,
+            reset_after: Duration::from_secs(30),
         }
     }
 }
@@ -118,6 +125,7 @@ mod tests {
             max_backoff: Duration::from_secs(2),
             backoff_multiplier: 3.0,
             max_attempts: None,
+            reset_after: Duration::from_secs(30),
         };
         let mut backoff: ExponentialBackoff = config.into();
 
