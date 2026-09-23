@@ -1,0 +1,70 @@
+#![cfg(all(feature = "clob", feature = "ws"))]
+use futures::{SinkExt as _, StreamExt as _};
+use polymarket_client_sdk_v2::{
+    clob::ws::{Client, WsMessage},
+    types::U256,
+    ws::config::Config,
+};
+use serde_json::json;
+use std::time::Duration;
+use tokio::{net::TcpListener, time::timeout};
+use tokio_tungstenite::{accept_async, tungstenite::Message};
+
+#[tokio::test]
+async fn mixed_market_messages_preserve_dispatch_order_on_one_subscription() -> anyhow::Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let server = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await?;
+        let mut ws = accept_async(socket).await?;
+        let request = ws
+            .next()
+            .await
+            .ok_or_else(|| anyhow::anyhow!("subscription missing"))??;
+        let request: serde_json::Value = serde_json::from_str(request.to_text()?)?;
+        assert_eq!(request["custom_feature_enabled"], true);
+        let market = format!("0x{}", "01".repeat(32));
+        ws.send(Message::Text(json!([
+            {"event_type":"book", "asset_id":"1", "market":market, "timestamp":"1000", "bids":[], "asks":[]},
+            {"event_type":"price_change", "market":market, "timestamp":"1000", "price_changes":[{"asset_id":"1", "price":"0.5", "size":"2", "side":"BUY"}]},
+            {"event_type":"best_bid_ask", "asset_id":"1", "market":market, "timestamp":"1000", "best_bid":"0.5", "best_ask":"0.6", "spread":"0.1"}
+        ]).to_string().into())).await?;
+        while let Some(message) = ws.next().await {
+            match message? {
+                Message::Close(_) => break,
+                Message::Text(text) if text == "PING" => {
+                    ws.send(Message::Text("PONG".into())).await?
+                }
+                Message::Text(text) => anyhow::bail!("unexpected extra subscription: {text}"),
+                _ => {}
+            }
+        }
+        anyhow::Ok(())
+    });
+    let client = Client::new(&format!("ws://{address}"), Config::default())?;
+    let mut stream = Box::pin(client.subscribe_market_events(vec![U256::from(1)], true)?);
+    let messages = timeout(Duration::from_secs(3), async {
+        let mut messages = Vec::new();
+        for _ in 0..3 {
+            messages.push(
+                stream
+                    .next()
+                    .await
+                    .ok_or_else(|| anyhow::anyhow!("stream ended"))??,
+            );
+        }
+        anyhow::Ok(messages)
+    })
+    .await??;
+    assert!(matches!(
+        messages.as_slice(),
+        [
+            WsMessage::Book(_),
+            WsMessage::PriceChange(_),
+            WsMessage::BestBidAsk(_)
+        ]
+    ));
+    client.shutdown().await?;
+    timeout(Duration::from_secs(3), server).await???;
+    Ok(())
+}

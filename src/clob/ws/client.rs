@@ -205,6 +205,22 @@ impl<S: State> Client<S> {
         }))
     }
 
+    /// Subscribe once to ordered, typed public market messages, before per-type filtering.
+    ///
+    /// This preserves the SDK dispatch order across book, price and best-bid/ask updates.
+    /// Custom features enable best-bid/ask and market lifecycle messages. The caller must
+    /// handle all variants it needs; existing filtered subscription methods are unchanged.
+    pub fn subscribe_market_events(
+        &self,
+        asset_ids: Vec<U256>,
+        custom_features: bool,
+    ) -> Result<impl Stream<Item = Result<WsMessage>> + use<S>> {
+        self.inner
+            .get_or_create_channel(ChannelType::Market)?
+            .subscriptions
+            .subscribe_market_with_options(asset_ids, custom_features)
+    }
+
     /// Subscribes to real-time last trade price updates for specified assets.
     ///
     /// Returns a stream of the most recent executed trade price for each asset.
