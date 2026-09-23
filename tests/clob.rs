@@ -881,6 +881,12 @@ mod unauthenticated {
         assert_eq!(fd.exponent, 1);
         assert!(fd.taker_only);
 
+        assert_eq!(
+            response.accepting_order_timestamp,
+            Some(DateTime::parse_from_rfc3339("2026-04-17T21:01:26Z")?.with_timezone(&Utc))
+        );
+        assert_eq!(response.rewards.as_ref().unwrap().moas, Some(dec!(4)));
+
         // `clob_market_info` should prime the fee cache, so `fee_exponent` resolves
         // from `fd` without hitting `/fee-rate`.
         for token in response.tokens.iter().flatten() {

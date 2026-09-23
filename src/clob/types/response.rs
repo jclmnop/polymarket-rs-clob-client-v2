@@ -774,6 +774,18 @@ pub struct ClobToken {
     pub outcome: String,
 }
 
+/// Reward eligibility parameters returned by `/clob-markets/{condition_id}`.
+#[non_exhaustive]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct ClobMarketRewards {
+    #[serde(rename = "mi")]
+    pub min_size: Option<Decimal>,
+    #[serde(rename = "ma")]
+    pub max_spread: Option<Decimal>,
+    /// Numeric `moas` parameter. The API does not currently document its meaning or units.
+    pub moas: Option<Decimal>,
+}
+
 /// Response from `GET /clob-markets/{condition_id}`. Uses the server's short wire
 /// keys (`c`, `t`, `mts`, …) renamed to ergonomic Rust names.
 #[non_exhaustive]
@@ -802,6 +814,18 @@ pub struct ClobMarketInfoResponse {
     pub taker_base_fee: Option<Decimal>,
     #[serde(rename = "rfqe", default)]
     pub rfq_enabled: bool,
+    #[serde(rename = "ao")]
+    pub accepting_orders: Option<bool>,
+    #[serde(rename = "aot")]
+    pub accepting_order_timestamp: Option<DateTime<Utc>>,
+    /// Whether taker orders are delayed before processing. Omitted by the API when false.
+    #[serde(rename = "itode", default)]
+    pub taker_order_delay_enabled: bool,
+    #[serde(rename = "r")]
+    pub rewards: Option<ClobMarketRewards>,
+    /// API version, preserved verbatim rather than assuming an unknown version is supported.
+    #[serde(rename = "v")]
+    pub version: Option<String>,
 }
 
 #[non_exhaustive]
