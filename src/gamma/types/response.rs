@@ -232,6 +232,8 @@ pub struct Event {
     pub schema: Option<String>,
     /// API version, currently `v1` or `v2`. Unknown versions are preserved verbatim.
     pub version: Option<String>,
+    /// Open-ended metadata defined by the event's market family (for example crypto prices).
+    pub event_metadata: Option<serde_json::Map<String, serde_json::Value>>,
     pub ticker: Option<String>,
     pub slug: Option<String>,
     pub title: Option<String>,

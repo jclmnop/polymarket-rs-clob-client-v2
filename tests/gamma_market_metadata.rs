@@ -14,7 +14,10 @@ fn market_json() -> Value {
             "twapEnabled": true, "twapLookbackSeconds": 60
         },
         "cryptoMarketConfigId": "btc-5m-twap-60",
-        "events": [{"id": "456", "version": "v1"}],
+        "events": [{"id": "456", "version": "v1", "eventMetadata": {
+            "priceToBeat": 86_261.373_922_297_18, "finalPrice": 86_248.416_459_831_61,
+            "futureMetadata": {"nested": [true, null, "value"]}
+        }}],
         "feeSchedule": {"exponent": 1, "rate": 0.07, "rebateRate": 0.2, "takerOnly": true},
         "feeType": "crypto_fees_v2",
         "version": "v1"
@@ -97,6 +100,33 @@ fn fractional_exponents_and_future_labels_are_preserved() -> anyhow::Result<()> 
     assert_eq!(market.version.as_deref(), Some("v3"));
     assert_eq!(market.combo_status.as_deref(), Some("future-status"));
     assert_eq!(market.events.unwrap()[0].version.as_deref(), Some("v3"));
+    Ok(())
+}
+
+#[test]
+fn event_metadata_preserves_open_ended_values_and_optional_objects() -> anyhow::Result<()> {
+    let input = market_json();
+    let market: Market = serde_json::from_value(input.clone())?;
+    assert_eq!(
+        serde_json::to_value(market.events.unwrap()[0].event_metadata.as_ref())?,
+        input["events"][0]["eventMetadata"]
+    );
+    for metadata in [json!(null), json!({})] {
+        let mut input = market_json();
+        input["events"][0]["eventMetadata"] = metadata.clone();
+        let market: Market = serde_json::from_value(input)?;
+        assert_eq!(
+            serde_json::to_value(market.events.unwrap()[0].event_metadata.as_ref())?,
+            metadata
+        );
+    }
+    let mut input = market_json();
+    input["events"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("eventMetadata");
+    let market: Market = serde_json::from_value(input)?;
+    assert!(market.events.unwrap()[0].event_metadata.is_none());
     Ok(())
 }
 
