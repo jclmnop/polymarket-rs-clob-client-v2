@@ -1,7 +1,7 @@
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError, RwLock};
 
 use async_stream::try_stream;
-use dashmap::mapref::one::{Ref, RefMut};
+use dashmap::mapref::one::Ref;
 use dashmap::{DashMap, Entry};
 use futures::Stream;
 use futures::StreamExt as _;
@@ -17,9 +17,9 @@ use crate::auth::state::{Authenticated, State, Unauthenticated};
 use crate::auth::{Credentials, Kind as AuthKind, Normal};
 use crate::error::Error;
 use crate::types::{Address, B256, Decimal, U256};
-use crate::ws::ConnectionManager;
 use crate::ws::config::{Config, HeartbeatType};
-use crate::ws::connection::ConnectionState;
+use crate::ws::connection::{CloseInfo, ConnectionState};
+use crate::ws::{ConnectionManager, WsError};
 
 /// WebSocket client for real-time market data and user updates.
 ///
@@ -75,6 +75,8 @@ struct ClientInner<S: State> {
     base_endpoint: String,
     /// Resources for each WebSocket channel (lazily initialized)
     channels: DashMap<ChannelType, ChannelResources>,
+    /// Serializes terminal client shutdown against lazy channel creation.
+    closed: RwLock<bool>,
 }
 
 impl Client<Unauthenticated> {
@@ -94,6 +96,7 @@ impl Client<Unauthenticated> {
                 config,
                 base_endpoint,
                 channels: DashMap::new(),
+                closed: RwLock::new(false),
             }),
         })
     }
@@ -117,6 +120,7 @@ impl Client<Unauthenticated> {
             config,
             base_endpoint,
             channels,
+            closed,
             ..
         } = inner;
 
@@ -130,6 +134,7 @@ impl Client<Unauthenticated> {
                 config,
                 base_endpoint,
                 channels,
+                closed,
             }),
         })
     }
@@ -137,6 +142,39 @@ impl Client<Unauthenticated> {
 
 // Methods available in any state
 impl<S: State> Client<S> {
+    /// Close all channels and wait for bounded socket/task cleanup.
+    ///
+    /// Affects all clones; this client cannot be used for new subscriptions afterwards.
+    pub async fn shutdown(&self) -> Result<()> {
+        *self
+            .inner
+            .closed
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = true;
+        let connections: Vec<_> = self
+            .inner
+            .channels
+            .iter()
+            .map(|entry| entry.connection.clone())
+            .collect();
+        for connection in &connections {
+            connection.request_shutdown();
+        }
+        let results =
+            futures::future::join_all(connections.iter().map(ConnectionManager::shutdown)).await;
+        self.inner.channels.clear();
+        for result in results {
+            result?;
+        }
+        Ok(())
+    }
+
+    /// Details of the most recent server close for this channel.
+    #[must_use]
+    pub fn close_info(&self, channel_type: ChannelType) -> Option<CloseInfo> {
+        self.inner.channel(channel_type)?.connection.close_info()
+    }
+
     /// Subscribes to real-time orderbook updates for specified market assets.
     ///
     /// Returns a stream of orderbook snapshots showing all bid and ask levels.
@@ -559,6 +597,7 @@ impl<K: AuthKind> Client<Authenticated<K>> {
             config,
             base_endpoint,
             channels,
+            closed,
             ..
         } = inner;
         channels.remove(&ChannelType::User);
@@ -569,6 +608,7 @@ impl<K: AuthKind> Client<Authenticated<K>> {
                 config,
                 base_endpoint,
                 channels,
+                closed,
             }),
         })
     }
@@ -579,13 +619,30 @@ impl<S: State> ClientInner<S> {
         &self,
         channel_type: ChannelType,
     ) -> Result<Ref<'_, ChannelType, ChannelResources>> {
-        self.channels
-            .entry(channel_type)
-            .or_try_insert_with(|| {
+        let closed = self.closed.read().unwrap_or_else(PoisonError::into_inner);
+        if *closed {
+            return Err(WsError::ConnectionClosed.into());
+        }
+        // Holding the lifecycle read lock prevents shutdown from missing a new channel.
+        let mut config = self.config.clone();
+        config.stop_on_market_resolution = channel_type == ChannelType::Market;
+        let resources = match self.channels.entry(channel_type) {
+            Entry::Occupied(mut entry) => {
+                if entry.get().connection.is_closed() {
+                    // A deliberate new subscription can replace a terminal resolved channel.
+                    let endpoint = channel_endpoint(&self.base_endpoint, channel_type);
+                    entry.insert(ChannelResources::new(endpoint, config)?);
+                }
+                entry.into_ref().downgrade()
+            }
+            Entry::Vacant(entry) => {
                 let endpoint = channel_endpoint(&self.base_endpoint, channel_type);
-                ChannelResources::new(endpoint, self.config.clone())
-            })
-            .map(RefMut::downgrade)
+                entry
+                    .insert(ChannelResources::new(endpoint, config)?)
+                    .downgrade()
+            }
+        };
+        Ok(resources)
     }
 
     fn channel(&self, channel_type: ChannelType) -> Option<Ref<'_, ChannelType, ChannelResources>> {

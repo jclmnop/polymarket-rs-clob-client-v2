@@ -5,7 +5,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Instant;
 
 use async_stream::try_stream;
@@ -73,6 +73,7 @@ pub enum ChannelType {
 
 /// Manages active subscriptions and routes messages to subscribers.
 pub struct SubscriptionManager {
+    reconnect_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     connection: ConnectionManager<WsMessage, Arc<InterestTracker>>,
     active_subs: DashMap<String, SubscriptionInfo>,
     interest: Arc<InterestTracker>,
@@ -94,6 +95,7 @@ impl SubscriptionManager {
         interest: Arc<InterestTracker>,
     ) -> Self {
         Self {
+            reconnect_task: Mutex::new(None),
             connection,
             active_subs: DashMap::new(),
             interest,
@@ -106,41 +108,32 @@ impl SubscriptionManager {
 
     /// Start the reconnection handler that re-subscribes on connection recovery.
     pub fn start_reconnection_handler(self: &Arc<Self>) {
-        let this = Arc::clone(self);
-
-        tokio::spawn(async move {
-            let mut state_rx = this.connection.state_receiver();
-            let mut was_connected = state_rx.borrow().is_connected();
-
-            loop {
-                // Wait for next state change
-                if state_rx.changed().await.is_err() {
-                    // Channel closed, connection manager is gone
+        let mut task = self
+            .reconnect_task
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if task.is_some() {
+            return;
+        }
+        let mut state_rx = self.connection.state_receiver();
+        let weak = Arc::downgrade(self);
+        *task = Some(tokio::spawn(async move {
+            while state_rx.changed().await.is_ok() {
+                let state = *state_rx.borrow_and_update();
+                // Never hold a strong subscription/connection owner across an await.
+                let Some(this) = weak.upgrade() else {
+                    break;
+                };
+                if this.connection.is_closed() {
                     break;
                 }
-
-                let state = *state_rx.borrow_and_update();
-
-                match state {
-                    ConnectionState::Connected { .. } => {
-                        if was_connected {
-                            // Reconnect to subscriptions
-                            #[cfg(feature = "tracing")]
-                            tracing::debug!("WebSocket reconnected, re-establishing subscriptions");
-                            this.resubscribe_all();
-                        }
-                        was_connected = true;
-                    }
-                    ConnectionState::Disconnected => {
-                        // Connection permanently closed
-                        break;
-                    }
-                    _ => {
-                        // Other states are no-op
-                    }
+                if matches!(state, ConnectionState::Connected { .. })
+                    && this.connection.generation() > 1
+                {
+                    this.resubscribe_all();
                 }
             }
-        });
+        }));
     }
 
     /// Re-send subscription requests for all tracked assets and markets.
@@ -214,6 +207,9 @@ impl SubscriptionManager {
         asset_ids: Vec<U256>,
         custom_features: bool,
     ) -> Result<impl Stream<Item = Result<WsMessage>> + use<>> {
+        if self.connection.is_closed() {
+            return Err(WsError::ConnectionClosed.into());
+        }
         if asset_ids.is_empty() {
             return Err(WsError::SubscriptionFailed(
                 "asset_ids cannot be empty: at least one asset ID must be provided for subscription"
@@ -337,6 +333,9 @@ impl SubscriptionManager {
 
         // Store auth for re-subscription on reconnect.
         // We can recover from poisoned lock because Option<Credentials> has no inconsistent intermediate state.
+        if self.connection.is_closed() {
+            return Err(WsError::ConnectionClosed.into());
+        }
         *self
             .last_auth
             .write()
@@ -561,5 +560,18 @@ impl SubscriptionManager {
         });
 
         Ok(())
+    }
+}
+
+impl Drop for SubscriptionManager {
+    fn drop(&mut self) {
+        if let Some(task) = self
+            .reconnect_task
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
+            task.abort();
+        }
     }
 }

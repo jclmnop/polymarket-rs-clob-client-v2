@@ -74,6 +74,7 @@ impl Client<Unauthenticated> {
     /// Create a new unauthenticated RTDS client with the specified endpoint and configuration.
     pub fn new(endpoint: &str, mut config: Config) -> Result<Self> {
         config.heartbeat_type = HeartbeatType::ControlFrame;
+        config.stop_on_market_resolution = false;
         let connection = ConnectionManager::new(endpoint.to_owned(), config.clone(), SimpleParser)?;
         let subscriptions = Arc::new(SubscriptionManager::new(connection.clone()));
 
@@ -141,6 +142,19 @@ impl Client<Unauthenticated> {
 
 // Methods available in any state
 impl<S: State> Client<S> {
+    /// Close the shared RTDS connection and wait for bounded socket/task cleanup.
+    ///
+    /// Affects every clone. Construct a new client to subscribe again.
+    pub async fn shutdown(&self) -> Result<()> {
+        self.inner.connection.shutdown().await
+    }
+
+    /// Details of the most recent peer-initiated close.
+    #[must_use]
+    pub fn close_info(&self) -> Option<crate::ws::connection::CloseInfo> {
+        self.inner.connection.close_info()
+    }
+
     /// Subscribes to real-time cryptocurrency price updates from Binance.
     ///
     /// Returns a stream of cryptocurrency prices for the specified trading pairs.

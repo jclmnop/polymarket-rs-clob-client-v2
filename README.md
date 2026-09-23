@@ -449,6 +449,26 @@ Available streams:
 
 See [`examples/clob/ws/`](examples/clob/ws/) for more WebSocket examples including authenticated user streams.
 
+#### Connection lifetime and recovery
+
+CLOB and RTDS client clones share their connections. Keep a client alive while consuming its
+streams: stream receivers alone do not own the transport. Dropping the last client requests
+bounded, best-effort cleanup. Use `client.shutdown().await?` to wait for cleanup explicitly;
+this stops every clone of that client and closes its streams. Construct a new client afterwards.
+Unsubscribing the last CLOB asset/market also retires that channel; a later subscription opens
+a fresh connection.
+
+Transient failures reconnect and resubscribe automatically. Heartbeat timeouts reconnect the
+transport too. CLOB uses text `PING`/`PONG` (after its initial subscription); RTDS uses matching
+WebSocket control frames. Retry backoff resets only after `config.reconnect.reset_after`
+(30 seconds by default), not merely after a successful handshake.
+
+Close logs include the endpoint, connection ID, code, and reason. A normal CLOB **market** close
+with reason `all subscribed assets resolved` is terminal: its streams end without retrying the
+expired assets. Inspect `client.close_info(ChannelType::Market)` for details. An explicit fresh
+subscription can open a new channel on the retained client. This terminal rule never applies
+to authenticated user/settlement channels or RTDS. Other normal closes still reconnect.
+
 ### Optional APIs
 
 #### Data API

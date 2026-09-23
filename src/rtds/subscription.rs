@@ -3,7 +3,7 @@
     reason = "Subscription types deliberately include the module name for clarity"
 )]
 
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Instant;
 
 use async_stream::try_stream;
@@ -63,6 +63,7 @@ pub struct SubscriptionInfo {
 
 /// Manages active subscriptions and routes messages to subscribers.
 pub struct SubscriptionManager {
+    reconnect_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     connection: ConnectionManager<RtdsMessage, SimpleParser>,
     active_subs: DashMap<String, SubscriptionInfo>,
     /// Subscribed topics with reference counts (for multiplexing)
@@ -75,6 +76,7 @@ impl SubscriptionManager {
     #[must_use]
     pub fn new(connection: ConnectionManager<RtdsMessage, SimpleParser>) -> Self {
         Self {
+            reconnect_task: Mutex::new(None),
             connection,
             active_subs: DashMap::new(),
             subscribed_topics: DashMap::new(),
@@ -84,41 +86,32 @@ impl SubscriptionManager {
 
     /// Start the reconnection handler that re-subscribes on connection recovery.
     pub fn start_reconnection_handler(self: &Arc<Self>) {
-        let this = Arc::clone(self);
-
-        tokio::spawn(async move {
-            let mut state_rx = this.connection.state_receiver();
-            let mut was_connected = state_rx.borrow().is_connected();
-
-            loop {
-                // Wait for next state change
-                if state_rx.changed().await.is_err() {
-                    // Channel closed, connection manager is gone
+        let mut task = self
+            .reconnect_task
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if task.is_some() {
+            return;
+        }
+        let mut state_rx = self.connection.state_receiver();
+        let weak = Arc::downgrade(self);
+        *task = Some(tokio::spawn(async move {
+            while state_rx.changed().await.is_ok() {
+                let state = *state_rx.borrow_and_update();
+                // Never hold a strong subscription/connection owner across an await.
+                let Some(this) = weak.upgrade() else {
+                    break;
+                };
+                if this.connection.is_closed() {
                     break;
                 }
-
-                let state = *state_rx.borrow_and_update();
-
-                match state {
-                    ConnectionState::Connected { .. } => {
-                        if was_connected {
-                            // Reconnect to subscriptions
-                            #[cfg(feature = "tracing")]
-                            tracing::debug!("RTDS reconnected, re-establishing subscriptions");
-                            this.resubscribe_all();
-                        }
-                        was_connected = true;
-                    }
-                    ConnectionState::Disconnected => {
-                        // Connection permanently closed
-                        break;
-                    }
-                    _ => {
-                        // Other states are no-op
-                    }
+                if matches!(state, ConnectionState::Connected { .. })
+                    && this.connection.generation() > 1
+                {
+                    this.resubscribe_all();
                 }
             }
-        });
+        }));
     }
 
     /// Re-send subscription requests for all tracked topics.
@@ -177,6 +170,9 @@ impl SubscriptionManager {
         &self,
         subscription: Subscription,
     ) -> Result<impl Stream<Item = Result<RtdsMessage>> + use<>> {
+        if self.connection.is_closed() {
+            return Err(crate::ws::WsError::ConnectionClosed.into());
+        }
         let topic_type = TopicType::new(subscription.topic.clone(), subscription.msg_type.clone());
 
         // Store auth for re-subscription on reconnect.
@@ -323,5 +319,18 @@ impl SubscriptionManager {
             .retain(|_, info| self.subscribed_topics.contains_key(&info.topic_type));
 
         Ok(())
+    }
+}
+
+impl Drop for SubscriptionManager {
+    fn drop(&mut self) {
+        if let Some(task) = self
+            .reconnect_task
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
+            task.abort();
+        }
     }
 }
