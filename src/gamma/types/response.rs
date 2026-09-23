@@ -228,6 +228,10 @@ pub struct Collection {
 #[non_exhaustive]
 pub struct Event {
     pub id: String,
+    #[serde(rename = "$schema")]
+    pub schema: Option<String>,
+    /// API version, currently `v1` or `v2`. Unknown versions are preserved verbatim.
+    pub version: Option<String>,
     pub ticker: Option<String>,
     pub slug: Option<String>,
     pub title: Option<String>,
@@ -336,6 +340,32 @@ pub struct Event {
     pub home_team_name: Option<String>,
 }
 
+/// Configuration for a recurring crypto market and its optional TWAP pricing window.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Builder)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct CryptoMarketConfig {
+    #[serde(rename = "$schema")]
+    pub schema: Option<String>,
+    pub id: String,
+    pub asset: String,
+    /// API duration label, such as `5m`.
+    pub duration: String,
+    pub twap_enabled: bool,
+    pub twap_lookback_seconds: Option<i64>,
+}
+
+/// Gamma fee schedule. Numeric fields retain decimal precision, including the exponent.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Builder)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct FeeSchedule {
+    pub exponent: Decimal,
+    pub rate: Decimal,
+    pub rebate_rate: Decimal,
+    pub taker_only: bool,
+}
+
 /// A prediction market.
 #[serde_as]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Builder)]
@@ -343,6 +373,16 @@ pub struct Event {
 #[non_exhaustive]
 pub struct Market {
     pub id: String,
+    #[serde(rename = "$schema")]
+    pub schema: Option<String>,
+    /// API version, currently `v1` or `v2`. Unknown versions are preserved verbatim.
+    pub version: Option<String>,
+    /// Combo eligibility, currently `pending`, `enabled`, or `disabled`.
+    pub combo_status: Option<String>,
+    pub crypto_market_config: Option<CryptoMarketConfig>,
+    pub crypto_market_config_id: Option<String>,
+    pub fee_schedule: Option<FeeSchedule>,
+    pub fee_type: Option<String>,
     pub question: Option<String>,
     #[serde_as(as = "NoneAsEmptyString")]
     #[serde(default)]
