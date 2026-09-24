@@ -1,6 +1,6 @@
 use bon::Builder;
-use serde::Deserialize;
-use serde_json::Value;
+use serde::{Deserialize, Deserializer as _};
+use serde_json::value::RawValue;
 use serde_with::{DefaultOnNull, DisplayFromStr, NoneAsEmptyString, serde_as};
 #[cfg(feature = "tracing")]
 use tracing::warn;
@@ -486,60 +486,119 @@ pub struct MidpointUpdate {
     pub timestamp: i64,
 }
 
-/// Deserialize messages from the byte slice, filtering by interest.
+/// Deserialize messages from a frame, filtering before allocating typed payloads.
 ///
-/// For single objects, the JSON is parsed once into a `Value`, then the `event_type` is
-/// extracted to check interest before final deserialization via `from_value()`.
-/// This avoids re-parsing the JSON text twice.
+/// The discriminator is read without building a JSON value tree. Interested messages are
+/// deserialized directly into their concrete structs; this also avoids the buffering used by
+/// the internally tagged `WsMessage` deserializer. Batch entries borrow `RawValue` slices from
+/// the frame and are processed in order without an intermediate vector of JSON values.
 ///
-/// For arrays, messages are processed one-by-one with tolerant parsing: unknown or invalid
-/// event types are skipped rather than causing the entire batch to fail.
+/// The frame must be valid JSON, even when nothing is requested. Unknown/missing/non-string
+/// event types and non-object entries are ignored. An invalid interested single message returns
+/// an error; invalid interested entries in a valid batch are logged and skipped.
+/// Direct struct decoding rejects duplicate fields instead of silently keeping the last value.
+///
+/// Uninterested snapshots allocate no per-level strings, maps or typed payloads. JSON is
+/// still scanned/validated using parser scratch space; escaped tags may also allocate.
 pub fn parse_if_interested(
     bytes: &[u8],
     interest: &MessageInterest,
 ) -> crate::Result<Vec<WsMessage>> {
-    // Parse JSON once into Value
-    let value: Value = serde_json::from_slice(bytes)
-        .map_err(|err| crate::error::Error::with_source(Kind::Internal, Box::new(err)))?;
+    if first_token(bytes) == Some(b'[') {
+        let mut deserializer = serde_json::Deserializer::from_slice(bytes);
+        let messages = deserializer
+            .deserialize_seq(InterestedBatch(*interest))
+            .map_err(frame_error)?;
+        deserializer.end().map_err(frame_error)?;
+        Ok(messages)
+    } else {
+        Ok(parse_interested_object(bytes, *interest)?
+            .into_iter()
+            .collect())
+    }
+}
 
-    match &value {
-        Value::Object(map) => {
-            // Single message: check event_type before full deserialization
-            let event_type = map.get("event_type").and_then(Value::as_str);
+fn first_token(bytes: &[u8]) -> Option<u8> {
+    bytes
+        .iter()
+        .copied()
+        .find(|byte| !byte.is_ascii_whitespace())
+}
 
-            match event_type {
-                None => Ok(vec![]),
-                Some(event_type) if !interest.is_interested_in_event(event_type) => Ok(vec![]),
-                Some(_) => {
-                    // Interested: deserialize from cached Value (no re-parsing)
-                    let msg: WsMessage = serde_json::from_value(value)?;
-                    Ok(vec![msg])
+fn frame_error(error: serde_json::Error) -> crate::error::Error {
+    crate::error::Error::with_source(Kind::Internal, Box::new(error))
+}
+
+fn parse_interested_object(
+    bytes: &[u8],
+    interest: MessageInterest,
+) -> crate::Result<Option<WsMessage>> {
+    #[derive(Deserialize)]
+    struct Header<'json> {
+        #[serde(borrow)]
+        event_type: Option<&'json RawValue>,
+    }
+    // Borrow ordinary strings, but accept JSON escapes in keys and discriminator values too.
+    #[derive(Deserialize)]
+    struct EventType<'json>(#[serde(borrow)] std::borrow::Cow<'json, str>);
+
+    if first_token(bytes) != Some(b'{') {
+        // Preserve JSON validation and primitive/nested-array tolerance without a Value tree.
+        serde_json::from_slice::<serde::de::IgnoredAny>(bytes).map_err(frame_error)?;
+        return Ok(None);
+    }
+
+    let header: Header<'_> = serde_json::from_slice(bytes).map_err(frame_error)?;
+    let Some(raw_type) = header.event_type else {
+        return Ok(None);
+    };
+    let Ok(EventType(event_type)) = serde_json::from_str(raw_type.get()) else {
+        return Ok(None);
+    };
+    if !interest.is_interested_in_event(&event_type) {
+        return Ok(None);
+    }
+    let message = match event_type.as_ref() {
+        "book" => serde_json::from_slice(bytes).map(WsMessage::Book),
+        "price_change" => serde_json::from_slice(bytes).map(WsMessage::PriceChange),
+        "tick_size_change" => serde_json::from_slice(bytes).map(WsMessage::TickSizeChange),
+        "last_trade_price" => serde_json::from_slice(bytes).map(WsMessage::LastTradePrice),
+        "best_bid_ask" => serde_json::from_slice(bytes).map(WsMessage::BestBidAsk),
+        "new_market" => serde_json::from_slice(bytes).map(WsMessage::NewMarket),
+        "market_resolved" => serde_json::from_slice(bytes).map(WsMessage::MarketResolved),
+        "trade" => serde_json::from_slice(bytes).map(WsMessage::Trade),
+        "order" => serde_json::from_slice(bytes).map(WsMessage::Order),
+        _ => return Ok(None),
+    }?;
+    Ok(Some(message))
+}
+
+struct InterestedBatch(MessageInterest);
+
+impl<'de> serde::de::Visitor<'de> for InterestedBatch {
+    type Value = Vec<WsMessage>;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("an array of websocket messages")
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let mut messages = Vec::new();
+        // Read one validated, borrowed element at a time. Do not use an untagged enum:
+        // its internal Content buffering defeats borrowing RawValue from the original frame.
+        while let Some(raw) = seq.next_element::<&RawValue>()? {
+            match parse_interested_object(raw.get().as_bytes(), self.0) {
+                Ok(Some(message)) => messages.push(message),
+                Ok(None) => {}
+                Err(error) => {
+                    #[cfg(feature = "tracing")]
+                    warn!(error = %error, "Skipping invalid WS event in batch");
+                    #[cfg(not(feature = "tracing"))]
+                    drop(error);
                 }
             }
         }
-        Value::Array(arr) => Ok(arr
-            .iter()
-            .filter_map(|elem| {
-                let obj = elem.as_object()?;
-                let event_type = obj.get("event_type").and_then(Value::as_str)?;
-
-                if !interest.is_interested_in_event(event_type) {
-                    return None;
-                }
-
-                serde_json::from_value(elem.clone())
-                    .inspect_err(|err| {
-                        #[cfg(feature = "tracing")]
-                        warn!(
-                            event_type = %event_type,
-                            error = %err,
-                            "Skipping unknown/invalid WS event in batch"
-                        );
-                    })
-                    .ok()
-            })
-            .collect()),
-        _ => Ok(vec![]),
+        Ok(messages)
     }
 }
 
