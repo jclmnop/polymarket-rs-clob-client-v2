@@ -15,6 +15,7 @@ use super::types::response::{
 use crate::Result;
 use crate::auth::state::{Authenticated, State, Unauthenticated};
 use crate::auth::{Credentials, Kind as AuthKind, Normal};
+use crate::clob::ws::interest::MessageInterest;
 use crate::error::Error;
 use crate::types::{Address, B256, Decimal, U256};
 use crate::ws::config::{Config, HeartbeatType};
@@ -205,20 +206,32 @@ impl<S: State> Client<S> {
         }))
     }
 
-    /// Subscribe once to ordered, typed public market messages, before per-type filtering.
+    /// Subscribe once to ordered, typed public market messages with optional interests.
     ///
     /// This preserves the SDK dispatch order across book, price and best-bid/ask updates.
-    /// Custom features enable best-bid/ask and market lifecycle messages. The caller must
-    /// handle all variants it needs; existing filtered subscription methods are unchanged.
+    /// `market_interest` selects message types to decode and yield; `None` selects all
+    /// market types. User-channel bits are ignored, and an empty resulting mask is an error.
+    /// `custom_features` independently enables best-bid/ask and lifecycle messages at the
+    /// server; selecting their interest bits does not enable that wire option automatically.
+    ///
+    /// The shared channel parser skips typed deserialization for unrequested types (JSON
+    /// framing still occurs). Parser interests are the union of subscriptions registered on
+    /// that channel and remain enabled until it closes; this stream also applies its own
+    /// mask, so another subscriber cannot broaden the messages it yields. Registering a
+    /// narrower stream never removes another subscriber's interests. Existing filtered
+    /// subscription methods retain their behavior and request the full market parser mask.
     pub fn subscribe_market_events(
         &self,
         asset_ids: Vec<U256>,
         custom_features: bool,
+        market_interest: Option<MessageInterest>,
     ) -> Result<impl Stream<Item = Result<WsMessage>> + use<S>> {
-        self.inner
-            .get_or_create_channel(ChannelType::Market)?
-            .subscriptions
-            .subscribe_market_with_options(asset_ids, custom_features)
+        let channel = self.inner.get_or_create_channel(ChannelType::Market)?;
+        channel.subscriptions.subscribe_market_with_interest(
+            asset_ids,
+            custom_features,
+            market_interest.unwrap_or(MessageInterest::MARKET),
+        )
     }
 
     /// Subscribes to real-time last trade price updates for specified assets.

@@ -11,6 +11,68 @@ use tokio::{net::TcpListener, time::timeout};
 use tokio_tungstenite::{accept_async, tungstenite::Message};
 
 #[tokio::test]
+async fn selective_streams_share_parser_interests_without_broadening_each_other()
+-> anyhow::Result<()> {
+    use polymarket_client_sdk_v2::clob::ws::interest::MessageInterest;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let (start, ready) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await?;
+        let mut ws = accept_async(socket).await?;
+        ws.next()
+            .await
+            .ok_or_else(|| anyhow::anyhow!("missing request"))??;
+        ready.await?;
+        let market = format!("0x{}", "01".repeat(32));
+        ws.send(Message::Text(json!([
+            {"event_type":"book", "asset_id":"2", "market":market, "timestamp":"1000", "bids":[], "asks":[]},
+            {"event_type":"book", "asset_id":"1", "market":market, "timestamp":"1000", "bids":[], "asks":[]},
+            {"event_type":"price_change", "market":market, "timestamp":"1000", "price_changes":[{"asset_id":"1", "price":"0.5", "size":"2", "side":"BUY"}]}
+        ]).to_string().into())).await?;
+        while let Some(message) = ws.next().await {
+            if matches!(message?, Message::Close(_)) {
+                break;
+            }
+        }
+        anyhow::Ok(())
+    });
+    let client = Client::new(&format!("ws://{address}"), Config::default())?;
+    assert!(
+        client
+            .subscribe_market_events(vec![U256::from(1)], false, Some(MessageInterest::USER))
+            .is_err()
+    );
+    let mut books = Box::pin(client.subscribe_market_events(
+        vec![U256::from(1)],
+        false,
+        Some(MessageInterest::BOOK),
+    )?);
+    let clone = client.clone();
+    let mut prices = Box::pin(clone.subscribe_market_events(
+        vec![U256::from(1)],
+        false,
+        Some(MessageInterest::PRICE_CHANGE | MessageInterest::USER),
+    )?);
+    start
+        .send(())
+        .map_err(|()| anyhow::anyhow!("server ended"))?;
+    let book = timeout(Duration::from_secs(3), books.next())
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("book stream ended"))??;
+    assert!(matches!(book, WsMessage::Book(v) if v.asset_id == U256::from(1)));
+    let price = timeout(Duration::from_secs(3), prices.next())
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("price stream ended"))??;
+    assert!(matches!(price, WsMessage::PriceChange(_)));
+    client.shutdown().await?;
+    assert!(books.next().await.is_none());
+    assert!(prices.next().await.is_none());
+    timeout(Duration::from_secs(3), server).await???;
+    Ok(())
+}
+
+#[tokio::test]
 async fn mixed_market_messages_preserve_dispatch_order_on_one_subscription() -> anyhow::Result<()> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
@@ -33,7 +95,7 @@ async fn mixed_market_messages_preserve_dispatch_order_on_one_subscription() -> 
             match message? {
                 Message::Close(_) => break,
                 Message::Text(text) if text == "PING" => {
-                    ws.send(Message::Text("PONG".into())).await?
+                    ws.send(Message::Text("PONG".into())).await?;
                 }
                 Message::Text(text) => anyhow::bail!("unexpected extra subscription: {text}"),
                 _ => {}
@@ -42,7 +104,7 @@ async fn mixed_market_messages_preserve_dispatch_order_on_one_subscription() -> 
         anyhow::Ok(())
     });
     let client = Client::new(&format!("ws://{address}"), Config::default())?;
-    let mut stream = Box::pin(client.subscribe_market_events(vec![U256::from(1)], true)?);
+    let mut stream = Box::pin(client.subscribe_market_events(vec![U256::from(1)], true, None)?);
     let messages = timeout(Duration::from_secs(3), async {
         let mut messages = Vec::new();
         for _ in 0..3 {

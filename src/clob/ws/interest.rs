@@ -108,6 +108,17 @@ impl InterestTracker {
         self.interest.fetch_or(interest.bits(), Ordering::Release);
     }
 
+    /// Clear the specified bits atomically; repeated removals are idempotent.
+    ///
+    /// This is a shared, non-reference-counted mask. Callers must not clear bits
+    /// still needed by another subscriber. Concurrent add/remove of the same bit
+    /// follows the atomic modification order; unrelated bits are preserved.
+    pub fn remove(&self, interest: MessageInterest) {
+        // A separate load followed by XOR could re-enable a concurrently cleared bit.
+        // Release/Acquire pairs with get(); the RMW does not consume the old value.
+        self.interest.fetch_and(!interest.bits(), Ordering::Release);
+    }
+
     /// Get the current interest set.
     #[must_use]
     pub fn get(&self) -> MessageInterest {
@@ -223,5 +234,40 @@ mod tests {
         tracker.add(MessageInterest::TRADE);
         assert!(tracker.is_interested(MessageInterest::BOOK));
         assert!(tracker.is_interested(MessageInterest::TRADE));
+    }
+
+    #[test]
+    fn repeated_and_concurrent_removal_cannot_toggle_bits_on() {
+        let tracker = InterestTracker::new();
+        tracker.remove(MessageInterest::ALL);
+        assert_eq!(tracker.get(), MessageInterest::NONE);
+        tracker.add(MessageInterest::BOOK | MessageInterest::PRICE_CHANGE);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                let tracker = &tracker;
+                scope.spawn(move || {
+                    for _ in 0..1000 {
+                        tracker.remove(MessageInterest::BOOK);
+                        tracker.add(MessageInterest::BEST_BID_ASK);
+                        assert!(!tracker.is_interested(MessageInterest::BOOK));
+                    }
+                });
+            }
+        });
+        assert_eq!(
+            tracker.get(),
+            MessageInterest::PRICE_CHANGE | MessageInterest::BEST_BID_ASK
+        );
+    }
+
+    #[test]
+    fn unwanted_payload_is_not_deserialized_into_a_typed_book() {
+        use crate::ws::traits::MessageParser as _;
+        let tracker = Arc::new(InterestTracker::new());
+        tracker.add(MessageInterest::PRICE_CHANGE);
+        let malformed_book = br#"{"event_type":"book","asset_id":"not-an-id"}"#;
+        assert!(tracker.parse(malformed_book).unwrap().is_empty());
+        tracker.add(MessageInterest::BOOK);
+        tracker.parse(malformed_book).unwrap_err();
     }
 }

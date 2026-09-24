@@ -207,6 +207,17 @@ impl SubscriptionManager {
         asset_ids: Vec<U256>,
         custom_features: bool,
     ) -> Result<impl Stream<Item = Result<WsMessage>> + use<>> {
+        self.subscribe_market_with_interest(asset_ids, custom_features, MessageInterest::MARKET)
+    }
+
+    /// Subscribe with a per-stream market mask, registering parser interest before sending.
+    /// The channel keeps a conservative union until close; streams filter their own masks.
+    pub fn subscribe_market_with_interest(
+        &self,
+        asset_ids: Vec<U256>,
+        custom_features: bool,
+        interest: MessageInterest,
+    ) -> Result<impl Stream<Item = Result<WsMessage>> + use<>> {
         if self.connection.is_closed() {
             return Err(WsError::ConnectionClosed.into());
         }
@@ -218,7 +229,17 @@ impl SubscriptionManager {
             .into());
         }
 
-        self.interest.add(MessageInterest::MARKET);
+        let interest = interest.intersection(MessageInterest::MARKET);
+        if interest.is_empty() {
+            return Err(
+                WsError::SubscriptionFailed("market interest cannot be empty".to_owned()).into(),
+            );
+        }
+        // Add only the requested bits, never add all then subtract: another stream may
+        // share this parser, and incoming frames can race subscription registration.
+        self.interest.add(interest);
+        // Install the receiver before the wire request can trigger an initial snapshot.
+        let mut rx = self.connection.subscribe();
 
         // Track if custom features are enabled (for re-subscription on reconnect)
         if custom_features {
@@ -277,14 +298,24 @@ impl SubscriptionManager {
         );
 
         // Create filtered stream with its own receiver
-        let mut rx = self.connection.subscribe();
         let asset_ids_set: HashSet<U256> = asset_ids.into_iter().collect();
 
         Ok(try_stream! {
             loop {
                 match rx.recv().await {
                     Ok(msg) => {
-                        // Filter messages by asset_id
+                        let flag = match &msg {
+                            WsMessage::Book(_) => MessageInterest::BOOK,
+                            WsMessage::PriceChange(_) => MessageInterest::PRICE_CHANGE,
+                            WsMessage::LastTradePrice(_) => MessageInterest::LAST_TRADE_PRICE,
+                            WsMessage::TickSizeChange(_) => MessageInterest::TICK_SIZE,
+                            WsMessage::BestBidAsk(_) => MessageInterest::BEST_BID_ASK,
+                            WsMessage::NewMarket(_) => MessageInterest::NEW_MARKET,
+                            WsMessage::MarketResolved(_) => MessageInterest::MARKET_RESOLVED,
+                            _ => MessageInterest::NONE,
+                        };
+                        if flag.is_empty() || !interest.contains(flag) { continue; }
+                        // Filter messages by asset_id as well as this stream's interest.
                         let should_yield = match &msg {
                             WsMessage::Book(book) => asset_ids_set.contains(&book.asset_id),
                             WsMessage::PriceChange(price) => {
