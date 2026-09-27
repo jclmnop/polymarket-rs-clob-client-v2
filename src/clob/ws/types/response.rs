@@ -169,6 +169,9 @@ pub struct LastTradePrice {
     pub size: Option<Decimal>,
     /// Fee rate in basis points
     pub fee_rate_bps: Option<Decimal>,
+    /// Transaction identifier when supplied by the public market feed. A transaction
+    /// may contain multiple fills; this is not a globally unique trade identifier.
+    pub transaction_hash: Option<String>,
     /// Unix timestamp in milliseconds
     #[serde_as(as = "DisplayFromStr")]
     pub timestamp: i64,
