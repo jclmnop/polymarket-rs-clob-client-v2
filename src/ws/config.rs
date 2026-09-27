@@ -48,6 +48,16 @@ pub struct Config {
     /// Stop instead of reconnecting when a normal peer close reports all assets resolved.
     /// Enabled by the CLOB market client only; user and RTDS channels keep retrying.
     pub stop_on_market_resolution: bool,
+    /// Maximum text frames waiting for the dedicated parser, excluding its current frame.
+    /// Overflow terminates the logical connection instead of silently dropping data.
+    pub parser_queue_capacity: usize,
+    /// Maximum unparsed text bytes, including the frame currently being parsed.
+    /// This is a wire-payload budget, not a bound on decoded objects or socket buffers.
+    pub parser_queue_max_bytes: usize,
+    /// Maximum time to finish accepted frames before a reconnect or terminal close.
+    /// A timeout terminates the logical connection; old frames never cross a reconnect.
+    /// Explicit shutdown is also subject to the connection's overall shutdown deadline.
+    pub parser_drain_timeout: Duration,
 }
 
 impl Default for Config {
@@ -58,6 +68,9 @@ impl Default for Config {
             reconnect: ReconnectConfig::default(),
             heartbeat_type: HeartbeatType::Text,
             stop_on_market_resolution: false,
+            parser_queue_capacity: 4096,
+            parser_queue_max_bytes: 64 * 1024 * 1024,
+            parser_drain_timeout: Duration::from_secs(5),
         }
     }
 }

@@ -28,6 +28,10 @@ use crate::auth::Credentials;
 pub trait MessageParser<M: DeserializeOwned>: Send + Sync + 'static {
     /// Parse incoming bytes into messages.
     ///
+    /// Called sequentially on a dedicated standard thread, not inside a Tokio runtime.
+    /// Implementations should finish in bounded time: shutdown cannot forcibly interrupt
+    /// arbitrary synchronous parser code. Frames borrow their original received buffer.
+    ///
     /// May return empty vec if messages are filtered out based on interest or other criteria.
     /// Handles both single objects and arrays of messages.
     fn parse(&self, bytes: &[u8]) -> crate::Result<Vec<M>>;

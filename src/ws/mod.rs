@@ -22,6 +22,7 @@
 pub mod config;
 pub mod connection;
 pub mod error;
+mod parser;
 pub mod traits;
 
 pub use connection::ConnectionManager;

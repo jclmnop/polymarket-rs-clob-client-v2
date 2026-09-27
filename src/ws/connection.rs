@@ -24,6 +24,7 @@ use tokio_tungstenite::{
 
 use super::config::{Config, HeartbeatType};
 use super::error::WsError;
+use super::parser::ParserWorker;
 use super::traits::MessageParser;
 use crate::auth::Credentials;
 use crate::ws::WithCredentials;
@@ -112,8 +113,10 @@ enum SessionEnd {
 /// Owns a reconnecting WebSocket connection.
 ///
 /// Clones share one connection. Dropping the last owner requests shutdown; `shutdown()`
-/// additionally waits for socket/task cleanup. Subscription receivers do not own the
-/// connection and finish after terminal shutdown, even if a client handle is retained.
+/// additionally waits for socket/task cleanup. JSON parsing and publication run on a
+/// dedicated thread, separate from socket reads and heartbeats. Subscription receivers
+/// do not own the connection and finish after terminal shutdown, even if a client handle
+/// is retained.
 #[derive(Clone)]
 pub struct ConnectionManager<M, P>
 where
@@ -161,21 +164,37 @@ where
             endpoint = %log_endpoint(&endpoint),
             connection_id = %uuid::Uuid::new_v4()
         );
+        #[cfg(feature = "tracing")]
+        let mut parser = span.in_scope(|| ParserWorker::spawn(&config, parser, broadcast_tx))?;
+        #[cfg(not(feature = "tracing"))]
+        let mut parser = ParserWorker::spawn(&config, parser, broadcast_tx)?;
         let worker = async move {
             // Constructed outside the future so even abort-before-first-poll signals completion.
             let completion = completion;
-            Self::connection_loop(
-                endpoint,
-                config,
-                sender_rx,
-                broadcast_tx,
-                parser,
-                &completion.state,
-                close_tx,
-                stop_rx,
-                task_generation,
-            )
-            .await;
+            let mut parser_exited = parser.exit_receiver();
+            let drain_timeout = config.parser_drain_timeout;
+            tokio::select! {
+                () = Self::connection_loop(
+                    endpoint,
+                    config,
+                    sender_rx,
+                    &mut parser,
+                    &completion.state,
+                    close_tx,
+                    stop_rx,
+                    task_generation,
+                ) => {},
+                _ = parser_exited.wait_for(|exited| *exited) => {
+                    #[cfg(feature = "tracing")]
+                    tracing::error!("WebSocket parser worker exited unexpectedly; terminating connection; data may be missing");
+                }
+            }
+            if let Err(error) = parser.shutdown(drain_timeout).await {
+                #[cfg(feature = "tracing")]
+                tracing::error!(%error, "WebSocket parser shutdown failed");
+                #[cfg(not(feature = "tracing"))]
+                let _error = error;
+            }
             drop(completion);
         };
         #[cfg(feature = "tracing")]
@@ -206,8 +225,7 @@ where
         endpoint: String,
         config: Config,
         mut sender_rx: mpsc::UnboundedReceiver<String>,
-        broadcast_tx: broadcast::Sender<M>,
-        parser: P,
+        parser: &mut ParserWorker,
         state_tx: &watch::Sender<ConnectionState>,
         close_tx: watch::Sender<Option<CloseInfo>>,
         mut stop: watch::Receiver<bool>,
@@ -236,7 +254,7 @@ where
                     let end = tokio::select! {
                         biased;
                         () = cancelled(&mut stop) => SessionEnd::Shutdown,
-                        end = Self::handle_connection(&mut socket, &mut sender_rx, &broadcast_tx, &config, &parser) => end,
+                        end = Self::handle_connection(&mut socket, &mut sender_rx, &config, parser) => end,
                     };
                     alive_for = since.elapsed();
                     // A received Close already queued its reply inside tungstenite.
@@ -266,6 +284,28 @@ where
                 Ok(Err(error)) => SessionEnd::Failed(WsError::Connection(error)),
                 Err(_) => SessionEnd::Failed(WsError::Timeout),
             };
+            let parser_failed = matches!(
+                &end,
+                SessionEnd::Failed(WsError::ParserQueueFull { .. } | WsError::ParserWorkerFailed)
+            );
+            #[cfg(feature = "tracing")]
+            if parser_failed && let SessionEnd::Failed(error) = &end {
+                tracing::error!(%error, "WebSocket parser handoff failed; terminating connection");
+            }
+            // Fence accepted frames before publishing terminal close metadata or advancing
+            // the transport generation. This also preserves final data followed by Close.
+            // The old transport is already gone, even if its parser is still draining.
+            state_tx.send_replace(ConnectionState::Disconnected);
+            if let Err(error) = parser.drain(config.parser_drain_timeout).await {
+                #[cfg(feature = "tracing")]
+                tracing::error!(%error, "WebSocket parser drain failed; terminating connection");
+                #[cfg(not(feature = "tracing"))]
+                let _error = error;
+                break;
+            }
+            if parser_failed {
+                break;
+            }
             match end {
                 SessionEnd::Shutdown => break,
                 SessionEnd::PeerClosed(close) => {
@@ -323,16 +363,14 @@ where
                 () = sleep(delay) => {}
             }
         }
-        // Dropping the worker's only strong broadcast sender closes subscription streams.
-        drop(broadcast_tx);
+        // The parser owns the only strong broadcast sender and closes streams on shutdown.
     }
 
     async fn handle_connection(
         socket: &mut WsStream,
         sender_rx: &mut mpsc::UnboundedReceiver<String>,
-        broadcast_tx: &broadcast::Sender<M>,
         config: &Config,
-        parser: &P,
+        parser: &mut ParserWorker,
     ) -> SessionEnd {
         let mut ticks = interval_at(
             Instant::now() + config.heartbeat_interval,
@@ -378,16 +416,8 @@ where
                         Some(Ok(Message::Text(text))) => {
                             // RTDS sends an empty subscription acknowledgement.
                             if text.is_empty() { continue; }
-                            match parser.parse(text.as_bytes()) {
-                                Ok(messages) => {
-                                    for message in messages { drop(broadcast_tx.send(message)); }
-                                }
-                                Err(error) => {
-                                    #[cfg(feature = "tracing")]
-                                    tracing::warn!(%error, "Failed to parse WebSocket message");
-                                    #[cfg(not(feature = "tracing"))]
-                                    let _ = error;
-                                }
+                            if let Err(error) = parser.enqueue(text) {
+                                return SessionEnd::Failed(error);
                             }
                         }
                         Some(Ok(Message::Ping(_))) => {

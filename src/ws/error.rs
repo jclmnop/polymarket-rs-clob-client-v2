@@ -24,6 +24,18 @@ pub enum WsError {
     Timeout,
     /// The peer did not acknowledge a WebSocket heartbeat before its deadline.
     HeartbeatTimeout,
+    /// The non-blocking parser handoff exhausted its frame or wire-byte budget.
+    ParserQueueFull {
+        queued_frames: usize,
+        queued_bytes: usize,
+        frame_bytes: usize,
+        max_frames: usize,
+        max_bytes: usize,
+    },
+    /// The dedicated parser thread exited unexpectedly (for example, a parser panicked).
+    ParserWorkerFailed,
+    /// Accepted frames could not be drained within the configured deadline.
+    ParserDrainTimeout,
     /// Received an invalid or unexpected message
     InvalidMessage(String),
 }
@@ -39,6 +51,24 @@ impl fmt::Display for WsError {
             Self::Timeout => write!(f, "WebSocket operation timed out"),
             Self::HeartbeatTimeout => {
                 write!(f, "WebSocket heartbeat timeout: no matching PONG received")
+            }
+            Self::ParserQueueFull {
+                queued_frames,
+                queued_bytes,
+                frame_bytes,
+                max_frames,
+                max_bytes,
+            } => {
+                write!(
+                    f,
+                    "WebSocket parser queue full: frames={queued_frames}/{max_frames}, bytes={queued_bytes}/{max_bytes}, incoming_bytes={frame_bytes}; data may be missing"
+                )
+            }
+            Self::ParserWorkerFailed => {
+                write!(f, "WebSocket parser worker failed; data may be missing")
+            }
+            Self::ParserDrainTimeout => {
+                write!(f, "WebSocket parser drain timed out; data may be missing")
             }
             Self::InvalidMessage(msg) => write!(f, "Invalid WebSocket message: {msg}"),
         }
