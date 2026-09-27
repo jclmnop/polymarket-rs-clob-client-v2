@@ -818,9 +818,10 @@ pub struct ClobMarketInfoResponse {
     pub accepting_orders: Option<bool>,
     #[serde(rename = "aot")]
     pub accepting_order_timestamp: Option<DateTime<Utc>>,
-    /// Whether taker orders are delayed before processing. Omitted by the API when false.
+    /// Whether taker orders are delayed before processing. Missing/null is unknown:
+    /// retain presence so historical clients do not mistake absent metadata for false.
     #[serde(rename = "itode", default)]
-    pub taker_order_delay_enabled: bool,
+    pub taker_order_delay_enabled: Option<bool>,
     #[serde(rename = "r")]
     pub rewards: Option<ClobMarketRewards>,
     /// API version, preserved verbatim rather than assuming an unknown version is supported.
