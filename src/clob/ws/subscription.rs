@@ -341,10 +341,10 @@ impl SubscriptionManager {
                         }
                     }
                     Err(RecvError::Lagged(n)) => {
-                        #[cfg(not(feature = "tracing"))]
-                        let _ = n;
-                        #[cfg(feature = "tracing")]
-                        tracing::warn!("Subscription lagged, missed {n} messages — continuing");
+                        // Continuing would present an incomplete book/account stream as
+                        // healthy. Surface the loss and terminate this subscription so
+                        // the owner can reconcile/reseed before using further events.
+                        Err(WsError::SubscriptionLagged { missed: n })?;
                     }
                     Err(RecvError::Closed) => {
                         break;
@@ -431,10 +431,10 @@ impl SubscriptionManager {
                         }
                     }
                     Err(RecvError::Lagged(n)) => {
-                        #[cfg(not(feature = "tracing"))]
-                        let _ = n;
-                        #[cfg(feature = "tracing")]
-                        tracing::warn!("Subscription lagged, missed {n} messages — continuing");
+                        // Continuing would present an incomplete book/account stream as
+                        // healthy. Surface the loss and terminate this subscription so
+                        // the owner can reconcile/reseed before using further events.
+                        Err(WsError::SubscriptionLagged { missed: n })?;
                     }
                     Err(RecvError::Closed) => {
                         break;

@@ -14,6 +14,8 @@ pub enum WsError {
     Connection(tokio_tungstenite::tungstenite::Error),
     /// Error parsing a WebSocket message
     MessageParse(serde_json::Error),
+    /// A bounded subscription receiver lost messages; rebuild state before resubscribing.
+    SubscriptionLagged { missed: u64 },
     /// Subscription request failed
     SubscriptionFailed(String),
     /// Authentication failed for authenticated channel
@@ -45,6 +47,10 @@ impl fmt::Display for WsError {
         match self {
             Self::Connection(e) => write!(f, "WebSocket connection error: {e}"),
             Self::MessageParse(e) => write!(f, "Failed to parse WebSocket message: {e}"),
+            Self::SubscriptionLagged { missed } => write!(
+                f,
+                "WebSocket subscription lost {missed} messages; fresh state required"
+            ),
             Self::SubscriptionFailed(reason) => write!(f, "Subscription failed: {reason}"),
             Self::AuthenticationFailed => write!(f, "WebSocket authentication failed"),
             Self::ConnectionClosed => write!(f, "WebSocket connection closed"),

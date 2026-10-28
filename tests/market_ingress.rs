@@ -130,3 +130,57 @@ async fn mixed_market_messages_preserve_dispatch_order_on_one_subscription() -> 
     timeout(Duration::from_secs(3), server).await???;
     Ok(())
 }
+
+#[tokio::test]
+async fn lagged_subscription_errors_and_ends_instead_of_continuing_with_missing_data()
+-> anyhow::Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let (start, ready) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await?;
+        let mut ws = accept_async(socket).await?;
+        ws.next()
+            .await
+            .ok_or_else(|| anyhow::anyhow!("missing subscription"))??;
+        ready.await?;
+        let market = format!("0x{}", "01".repeat(32));
+        for n in 0..2048 {
+            ws.send(Message::Text(json!({"event_type":"book","asset_id":"1","market":market,"timestamp":(1000+n).to_string(),"bids":[],"asks":[]}).to_string().into())).await?;
+            if n % 16 == 0 {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        }
+        while let Some(message) = ws.next().await {
+            if matches!(message?, Message::Close(_)) {
+                break;
+            }
+        }
+        anyhow::Ok(())
+    });
+    let client = Client::new(&format!("ws://{address}"), Config::default())?;
+    let mut slow = Box::pin(client.subscribe_market_events(vec![U256::from(1)], false, None)?);
+    let mut fast = Box::pin(client.subscribe_market_events(vec![U256::from(1)], false, None)?);
+    start
+        .send(())
+        .map_err(|()| anyhow::anyhow!("server ended"))?;
+    timeout(Duration::from_secs(10), async {
+        for _ in 0..2048 {
+            fast.next()
+                .await
+                .ok_or_else(|| anyhow::anyhow!("fast stream ended"))??;
+        }
+        anyhow::Ok(())
+    })
+    .await??;
+    let error = slow
+        .next()
+        .await
+        .ok_or_else(|| anyhow::anyhow!("slow stream ended without loss error"))?
+        .expect_err("a lagged stream must not yield a later book as healthy");
+    assert!(error.to_string().contains("lost"), "{error}");
+    assert!(slow.next().await.is_none());
+    client.shutdown().await?;
+    timeout(Duration::from_secs(3), server).await???;
+    Ok(())
+}
