@@ -9,6 +9,9 @@ fn market_json() -> Value {
         "id": "123",
         "$schema": "https://gamma-api.polymarket.com/schemas/Market.json",
         "comboStatus": "disabled",
+        "resolutionMechanism": "oracle",
+        "fallbackResolutionType": "none",
+        "tradingEligible": true,
         "cryptoMarketConfig": {
             "id": "btc-5m-twap-60", "asset": "btc", "duration": "5m",
             "twapEnabled": true, "twapLookbackSeconds": 60
@@ -36,6 +39,9 @@ fn current_market_metadata_round_trips() -> anyhow::Result<()> {
         Some("btc-5m-twap-60")
     );
     assert_eq!(market.fee_type.as_deref(), Some("crypto_fees_v2"));
+    assert_eq!(market.resolution_mechanism.as_deref(), Some("oracle"));
+    assert_eq!(market.fallback_resolution_type.as_deref(), Some("none"));
+    assert_eq!(market.trading_eligible, Some(true));
     let config = market.crypto_market_config.as_ref().unwrap();
     assert_eq!(config.id, "btc-5m-twap-60");
     assert_eq!(config.asset, "btc");
@@ -69,7 +75,8 @@ fn omitted_and_null_metadata_remain_optional() -> anyhow::Result<()> {
         serde_json::from_value::<Market>(json!({
             "id": "123", "$schema": null, "version": null, "comboStatus": null,
             "cryptoMarketConfig": null, "cryptoMarketConfigId": null,
-            "feeSchedule": null, "feeType": null
+            "feeSchedule": null, "feeType": null,
+            "resolutionMechanism": null, "fallbackResolutionType": null, "tradingEligible": null
         }))?,
         expected
     );
@@ -141,5 +148,24 @@ fn metadata_is_not_reported_as_unknown() -> anyhow::Result<()> {
     let _: Option<Market> =
         serde_ignored::deserialize(input, |path| ignored.push(path.to_string()))?;
     assert!(ignored.is_empty(), "unexpected unknown fields: {ignored:?}");
+    Ok(())
+}
+
+#[test]
+fn resolution_values_and_explicit_ineligibility_are_preserved() -> anyhow::Result<()> {
+    for mechanism in ["oracle", "derived", "future-route"] {
+        for fallback in ["none", "lfmp", "equal_split", "manual", "future-fallback"] {
+            let input = json!({"id": "123", "resolutionMechanism": mechanism,
+                "fallbackResolutionType": fallback, "tradingEligible": false});
+            let market: Market = serde_json::from_value(input)?;
+            assert_eq!(market.resolution_mechanism.as_deref(), Some(mechanism));
+            assert_eq!(market.fallback_resolution_type.as_deref(), Some(fallback));
+            assert_eq!(market.trading_eligible, Some(false));
+            assert_eq!(
+                serde_json::from_value::<Market>(serde_json::to_value(&market)?)?,
+                market
+            );
+        }
+    }
     Ok(())
 }

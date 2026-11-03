@@ -392,6 +392,15 @@ pub struct Market {
     pub slug: Option<String>,
     pub twitter_card_image: Option<String>,
     pub resolution_source: Option<String>,
+    /// Gamma creation-time resolution route: `oracle` or `derived`.
+    /// Read-only and distinct from free-text `resolutionSource`; future values are preserved.
+    pub resolution_mechanism: Option<String>,
+    /// UMA P3 fallback: `none`, `lfmp`, `equal_split`, or `manual`.
+    /// Can change after deployment; future values are preserved.
+    pub fallback_resolution_type: Option<String>,
+    /// Creation-time trading eligibility, not a live maintenance/accepting-orders flag.
+    /// Explicit false means this market cannot trade; absent/null remain unknown.
+    pub trading_eligible: Option<bool>,
     pub end_date: Option<DateTime<Utc>>,
     pub category: Option<String>,
     pub amm_type: Option<String>,
