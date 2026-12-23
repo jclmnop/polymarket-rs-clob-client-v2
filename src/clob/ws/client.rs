@@ -262,15 +262,17 @@ impl<S: State> Client<S> {
                 let next = tokio::select! {
                     biased;
                     changed = state.changed() => {
-                        if changed.is_err() || connection.generation()!=generation && connection.generation()!=0 ||
-                            (connection.generation()!=0 && !state.borrow().is_connected()) {
+                        let current=connection.generation();
+                        if connection.close_info().is_some_and(|reason|reason.terminal) {
+                            stream.next().await
+                        }else if changed.is_err() || (current!=0 && (current!=generation || !state.borrow().is_connected())) {
                             None
                         } else { continue; }
                     }
                     item = stream.next() => item,
                 };
                 let msg=next.ok_or(WsError::ConnectionClosed)??;
-                if connection.generation()!=generation || !connection.state().is_connected() {
+                if connection.generation()!=generation || (!connection.state().is_connected() && !connection.close_info().is_some_and(|info|info.terminal)) {
                     Err(WsError::ConnectionClosed)?;
                 }
                 yield msg;

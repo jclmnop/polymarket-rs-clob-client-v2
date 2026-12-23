@@ -294,8 +294,12 @@ where
             }
             // Fence accepted frames before publishing terminal close metadata or advancing
             // the transport generation. This also preserves final data followed by Close.
-            // The old transport is already gone, even if its parser is still draining.
-            state_tx.send_replace(ConnectionState::Disconnected);
+            // Only a resolved-market close has a known final frame. In this case
+            // publish the terminal reason before waking single-session receivers.
+            let resolved = matches!(&end,SessionEnd::PeerClosed(close) if close.terminal);
+            if !resolved {
+                state_tx.send_replace(ConnectionState::Disconnected);
+            }
             if let Err(error) = parser.drain(config.parser_drain_timeout).await {
                 #[cfg(feature = "tracing")]
                 tracing::error!(%error, "WebSocket parser drain failed; terminating connection");
@@ -322,6 +326,7 @@ where
                     let terminal = close.terminal;
                     close_tx.send_replace(Some(close));
                     if terminal {
+                        state_tx.send_replace(ConnectionState::Disconnected);
                         break;
                     }
                 }

@@ -32,6 +32,8 @@ type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 /// connections always use TLS to the fixed Polymarket endpoint.
 #[derive(Clone)]
 pub struct Client {
+    #[cfg(feature = "polybolt-test")]
+    fixture: Option<std::net::SocketAddr>,
     clob: Credentials,
     username: Option<SecretString>,
 }
@@ -116,7 +118,32 @@ async fn text(socket: &mut Socket) -> Result<Utf8Bytes, Error> {
 impl Client {
     #[must_use]
     pub const fn new(clob: Credentials, username: Option<SecretString>) -> Self {
-        Self { clob, username }
+        Self {
+            clob,
+            username,
+            #[cfg(feature = "polybolt-test")]
+            fixture: None,
+        }
+    }
+
+    /// Loopback test transport. Can only send built-in synthetic keys.
+    ///
+    /// # Errors
+    /// Reject every non-loopback address.
+    #[cfg(feature = "polybolt-test")]
+    pub fn fixture(addr: std::net::SocketAddr) -> Result<Self, Error> {
+        if !addr.ip().is_loopback() {
+            return Err(Error::Policy);
+        }
+        Ok(Self {
+            clob: Credentials::new(
+                uuid::Uuid::from_u128(1),
+                "mock-secret".into(),
+                "mock-pass".into(),
+            ),
+            username: Some(SecretString::from("mock-user")),
+            fixture: Some(addr),
+        })
     }
 
     // tungstenite's protocol logger can format whole unmasked outbound frames.
@@ -221,6 +248,10 @@ impl Client {
         &self,
         subscription: Subscription,
     ) -> impl Stream<Item = Result<Frame, Error>> + Send + 'static {
+        #[cfg(feature = "polybolt-test")]
+        if let Some(addr) = self.fixture {
+            return self.run(format!("ws://{addr}"), subscription);
+        }
         self.run(ENDPOINT.to_owned(), subscription)
     }
 

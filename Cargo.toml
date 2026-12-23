@@ -40,6 +40,7 @@ ws = [
     "tokio/macros",
     "tokio/rt-multi-thread",
 ]
+polybolt-test = ["polybolt"]
 polybolt = ["dep:tokio-tungstenite", "dep:zeroize", "dep:tracing", "tokio/io-util", "tokio/net", "tokio/macros", "tokio/rt-multi-thread"]
 rtds = [
     "dep:backoff",
