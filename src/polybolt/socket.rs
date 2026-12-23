@@ -69,13 +69,10 @@ impl<'wire> Ack<'wire> {
         let msg: Self = serde_json::from_slice(bytes).map_err(|_redacted| Error::InvalidFrame)?;
         if msg.op == Some("error") {
             return Err(match msg.code {
-                Some(
-                    "auth_required"
-                    | "auth_expired"
-                    | "auth_invalid"
-                    | "auth_attempts"
-                    | "chainlink_key_required",
-                ) => Error::Authentication,
+                Some("auth_required" | "auth_expired" | "auth_invalid" | "auth_attempts") => {
+                    Error::Authentication
+                }
+                Some("chainlink_key_required") => Error::ChainlinkKeyRequired,
                 Some("auth_unavailable") => Error::Unavailable,
                 Some("chainlink_not_entitled") => Error::Entitlement,
                 Some("provider_required" | "bad_filter" | "bad_channel") => {
@@ -88,13 +85,14 @@ impl<'wire> Ack<'wire> {
     }
 }
 
-fn close(code: u16) -> Error {
+fn close(code: u16, reason: &str) -> Error {
     match code {
         4001 => Error::Authentication,
         4002 => Error::SlowConsumer,
         4003 => Error::Draining,
-        4008 => Error::Policy,
-        1008 => Error::Entitlement,
+        // 1008 is a general policy violation. Never echo arbitrary close text.
+        1008 if reason == "chainlink_not_entitled" => Error::EntitlementRevoked,
+        1008 | 4008 => Error::Policy,
         _ => Error::Disconnected,
     }
 }
@@ -108,7 +106,9 @@ async fn text(socket: &mut Socket) -> Result<Utf8Bytes, Error> {
                 .await
                 .map_err(|_redacted| Error::Disconnected)?,
             Some(Ok(Message::Pong(_))) => (),
-            Some(Ok(Message::Close(Some(info)))) => return Err(close(info.code.into())),
+            Some(Ok(Message::Close(Some(info)))) => {
+                return Err(close(info.code.into(), &info.reason));
+            }
             Some(Ok(Message::Binary(_) | Message::Frame(_))) => return Err(Error::InvalidFrame),
             _ => return Err(Error::Disconnected),
         }
@@ -322,19 +322,34 @@ mod tests {
             (4002, Error::SlowConsumer, true),
             (4003, Error::Draining, true),
             (4008, Error::Policy, false),
-            (1008, Error::Entitlement, false),
+            (1008, Error::Policy, false),
         ] {
-            assert_eq!(close(code), reason);
+            assert_eq!(close(code, "ignored"), reason);
             assert_eq!(reason.retryable(), retry);
         }
+        let revoked = close(1008, "chainlink_not_entitled");
+        assert_eq!(revoked, Error::EntitlementRevoked);
+        assert!(!revoked.retryable());
+        assert!(revoked.to_string().contains("close 1008"));
+        assert!(
+            !close(1008, "private reason")
+                .to_string()
+                .contains("private")
+        );
         for (code, reason) in [
             ("auth_invalid", Error::Authentication),
             ("auth_unavailable", Error::Unavailable),
+            ("chainlink_key_required", Error::ChainlinkKeyRequired),
             ("chainlink_not_entitled", Error::Entitlement),
             ("bad_filter", Error::InvalidSubscription),
         ] {
             let raw = serde_json::json!({"op":"error","code":code,"message":"ignored"}).to_string();
             assert_eq!(Ack::parse(raw.as_bytes()).err(), Some(reason));
+            if code.starts_with("chainlink_") {
+                assert!(!reason.retryable());
+                assert!(reason.to_string().contains(code));
+                assert!(!reason.to_string().contains("ignored"));
+            }
         }
     }
 }

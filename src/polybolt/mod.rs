@@ -32,7 +32,12 @@ pub enum Channel {
 pub enum Error {
     InvalidSubscription,
     Authentication,
+    /// The Chainlink key ID was missing or invalid when subscribing.
+    ChainlinkKeyRequired,
+    /// An explicit chainlink_not_entitled error acknowledgement.
     Entitlement,
+    /// The server closed a subscription after rechecking feed access.
+    EntitlementRevoked,
     Unavailable,
     SlowConsumer,
     Draining,
@@ -48,7 +53,14 @@ pub enum Error {
 
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "PolyBolt {self:?}")
+        match self {
+            Self::ChainlinkKeyRequired => f.write_str("PolyBolt chainlink_key_required"),
+            Self::Entitlement => {
+                f.write_str("PolyBolt chainlink_not_entitled (subscription denied)")
+            }
+            Self::EntitlementRevoked => f.write_str("PolyBolt chainlink_not_entitled (close 1008)"),
+            _ => write!(f, "PolyBolt {self:?}"),
+        }
     }
 }
 impl std::error::Error for Error {}
@@ -59,7 +71,9 @@ impl Error {
             self,
             Self::InvalidSubscription
                 | Self::Authentication
+                | Self::ChainlinkKeyRequired
                 | Self::Entitlement
+                | Self::EntitlementRevoked
                 | Self::Policy
                 | Self::ProviderMismatch
         )
