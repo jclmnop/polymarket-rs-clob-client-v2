@@ -3,7 +3,7 @@ use std::marker::PhantomData;
 use std::mem;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use alloy::dyn_abi::Eip712Domain;
 use alloy::primitives::{Signature, U256, keccak256};
@@ -55,7 +55,7 @@ use crate::clob::types::{
 };
 use crate::clob::types::{
     Amount, OrderPayload, OrderSignature, OrderType, Side, SignableOrder, SignatureType,
-    SignedOrder, TickSize, TradeStatusType,
+    SignedOrder, TickSize,
 };
 use crate::error::{Error, Kind as ErrorKind, Synchronization};
 use crate::types::{Address, B256, Decimal};
@@ -67,6 +67,7 @@ use crate::{
 const ORDER_NAME: Option<Cow<'static, str>> = Some(Cow::Borrowed("Polymarket CTF Exchange"));
 const VERSION_V1: Option<Cow<'static, str>> = Some(Cow::Borrowed("1"));
 const VERSION_V2: Option<Cow<'static, str>> = Some(Cow::Borrowed("2"));
+const VERSION_V3: Option<Cow<'static, str>> = Some(Cow::Borrowed("3"));
 const DEPOSIT_WALLET_NAME: &str = "DepositWallet";
 const DEPOSIT_WALLET_VERSION: &str = "1";
 const ORDER_TYPE_STRING: &str = concat!(
@@ -84,27 +85,65 @@ const SOLADY_TYPE_STRING: &str = concat!(
 
 const TERMINAL_CURSOR: &str = "LTE="; // base64("-1")
 
-pub(crate) const ORDER_VERSION_MISMATCH_ERROR: &str = "order_version_mismatch";
+const ORDER_VERSION_MISMATCH_ERROR: &str = "order_version_mismatch";
 
-const RESOLVE_TRADES_TIMEOUT: Duration = Duration::from_secs(30);
-const RESOLVE_TRADES_POLL_INTERVAL: Duration = Duration::from_millis(250);
-
-// A trade is resolved once execution reached a terminal outcome: it either
-// carries a settlement transaction hash or it failed and never will.
-fn is_trade_resolved(trade: &TradeResponse) -> bool {
-    matches!(trade.status, TradeStatusType::Failed) || !trade.transaction_hash.is_zero()
+// Only an explicit client rejection is safe to rebuild. A gateway failure or
+// timeout can hide an accepted order, even when it mentions a version mismatch.
+pub(super) fn rejected_version(status: &crate::error::Status) -> bool {
+    if status.status_code != reqwest::StatusCode::BAD_REQUEST {
+        return false;
+    }
+    let message = status.message.trim();
+    message == ORDER_VERSION_MISMATCH_ERROR
+        || serde_json::from_str::<serde_json::Value>(message)
+            .ok()
+            .is_some_and(|v| {
+                v.get("error").and_then(|v| v.as_str()) == Some(ORDER_VERSION_MISMATCH_ERROR)
+            })
 }
 
-// Extracts the settlement hashes for the given trade IDs from resolved
-// trades. Trades that failed execution never contribute a hash.
-fn transaction_hashes_for(trade_ids: &[String], resolved_trades: &[TradeResponse]) -> Vec<B256> {
-    trade_ids
-        .iter()
-        .filter_map(|id| resolved_trades.iter().find(|trade| trade.id == *id))
-        .filter(|trade| !matches!(trade.status, TradeStatusType::Failed))
-        .map(|trade| trade.transaction_hash)
-        .filter(|hash| !hash.is_zero())
-        .collect()
+impl OrderPayload {
+    /// Select the exact domain used for both signing and local order-ID calculation.
+    ///
+    /// # Errors
+    /// Returns an error if the chain or exchange is unavailable.
+    pub fn exchange_domain(&self, chain_id: u64, neg_risk: bool) -> Result<Eip712Domain> {
+        let config = contract_config(chain_id, neg_risk)
+            .ok_or(Error::missing_contract_config(chain_id, neg_risk))?;
+        let (version, contract) = match self {
+            Self::V1(_) => (VERSION_V1, Some(config.exchange)),
+            Self::V2(_) => (VERSION_V2, config.exchange_v2),
+            Self::V3(_) => (VERSION_V3, config.exchange_v3),
+        };
+        let exchange = contract.ok_or_else(|| {
+            Error::validation(format!(
+                "No V{} exchange contract configured for chain_id={chain_id}",
+                self.version()
+            ))
+        })?;
+        Ok(Eip712Domain {
+            name: ORDER_NAME,
+            version,
+            chain_id: Some(U256::from(chain_id)),
+            verifying_contract: Some(exchange),
+            ..Eip712Domain::default()
+        })
+    }
+
+    fn hash_in_domain(&self, domain: &Eip712Domain) -> B256 {
+        match self {
+            Self::V1(p) => p.order.eip712_signing_hash(domain),
+            Self::V2(p) | Self::V3(p) => p.order.eip712_signing_hash(domain),
+        }
+    }
+
+    /// Compute the venue order ID without posting the signed payload.
+    ///
+    /// # Errors
+    /// Returns an error if the chain or exchange is unavailable.
+    pub fn order_hash(&self, chain_id: u64, neg_risk: bool) -> Result<B256> {
+        Ok(self.hash_in_domain(&self.exchange_domain(chain_id, neg_risk)?))
+    }
 }
 
 fn push_hex(out: &mut String, bytes: &[u8]) {
@@ -326,7 +365,7 @@ impl<S: Signer, K: Kind> AuthenticationBuilder<'_, S, K> {
 ///
 /// #[tokio::main]
 /// async fn main() -> Result<()> {
-///     let client = Client::new("https://clob-v2.polymarket.com", Config::default())?;
+///     let client = Client::new("https://clob.polymarket.com", Config::default())?;
 ///
 ///     let ok = client.ok().await?;
 ///     println!("Ok: {ok}");
@@ -348,7 +387,7 @@ impl<S: Signer, K: Kind> AuthenticationBuilder<'_, S, K> {
 /// async fn main() -> anyhow::Result<()> {
 ///     let private_key = std::env::var(PRIVATE_KEY_VAR).expect("Need a private key");
 ///     let signer = LocalSigner::from_str(&private_key)?.with_chain_id(Some(POLYGON));
-///     let client = Client::new("https://clob-v2.polymarket.com", Config::default())?
+///     let client = Client::new("https://clob.polymarket.com", Config::default())?
 ///         .authentication_builder(&signer)
 ///         .authenticate()
 ///         .await?;
@@ -422,7 +461,7 @@ impl Drop for DroppingCancellationToken {
 
 impl Default for Client<Unauthenticated> {
     fn default() -> Self {
-        Client::new("https://clob-v2.polymarket.com", Config::default())
+        Client::new("https://clob.polymarket.com", Config::default())
             .expect("Client with default endpoint should succeed")
     }
 }
@@ -594,7 +633,7 @@ impl<S: State> Client<S> {
     /// ```no_run
     /// # use polymarket_client_sdk_v2::clob::{Client, Config};
     /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-    /// let client = Client::new("https://clob-v2.polymarket.com", Config::default())?;
+    /// let client = Client::new("https://clob.polymarket.com", Config::default())?;
     /// println!("Host: {}", client.host());
     /// # Ok(())
     /// # }
@@ -628,7 +667,7 @@ impl<S: State> Client<S> {
     /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
     /// use polymarket_client_sdk_v2::types::U256;
     ///
-    /// let client = Client::new("https://clob-v2.polymarket.com", Config::default())?;
+    /// let client = Client::new("https://clob.polymarket.com", Config::default())?;
     /// client.set_tick_size(U256::ZERO, TickSize::Hundredth);
     /// # Ok(())
     /// # }
@@ -649,7 +688,7 @@ impl<S: State> Client<S> {
     /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
     /// use polymarket_client_sdk_v2::types::U256;
     ///
-    /// let client = Client::new("https://clob-v2.polymarket.com", Config::default())?;
+    /// let client = Client::new("https://clob.polymarket.com", Config::default())?;
     /// client.set_neg_risk(U256::ZERO, true);
     /// # Ok(())
     /// # }
@@ -671,7 +710,7 @@ impl<S: State> Client<S> {
     /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
     /// use polymarket_client_sdk_v2::types::U256;
     ///
-    /// let client = Client::new("https://clob-v2.polymarket.com", Config::default())?;
+    /// let client = Client::new("https://clob.polymarket.com", Config::default())?;
     /// client.set_fee_rate_bps(U256::ZERO, 10); // 0.10% fee
     /// # Ok(())
     /// # }
@@ -751,15 +790,15 @@ impl<S: State> Client<S> {
         Ok(body.version)
     }
 
-    /// Retrieves the midpoint price for a single market outcome token.
+    /// Retrieves the midpoint price for a single exchange asset.
     ///
     /// The midpoint is the average of the best bid and best ask prices,
     /// calculated as `(best_bid + best_ask) / 2`. This represents a fair
-    /// market price estimate for the token.
+    /// market price estimate for the CTF token or Polymarket V2 position.
     ///
     /// # Errors
     ///
-    /// Returns an error if the request fails or the token ID is invalid.
+    /// Returns an error if the request fails or the asset ID is invalid.
     pub async fn midpoint(&self, request: &MidpointRequest) -> Result<MidpointResponse> {
         let params = request.query_params(None);
         let request = self
@@ -770,14 +809,14 @@ impl<S: State> Client<S> {
         crate::request(&self.inner.client, request, None).await
     }
 
-    /// Retrieves midpoint prices for multiple market outcome tokens in a single request.
+    /// Retrieves midpoint prices for multiple exchange assets in a single request.
     ///
     /// This is the batch version of [`Self::midpoint`]. Returns midpoint prices
-    /// for all requested tokens, allowing efficient bulk price queries.
+    /// for all requested assets, allowing efficient bulk price queries.
     ///
     /// # Errors
     ///
-    /// Returns an error if the request fails or any token ID is invalid.
+    /// Returns an error if the request fails or any asset ID is invalid.
     pub async fn midpoints(&self, requests: &[MidpointRequest]) -> Result<MidpointsResponse> {
         let request = self
             .client()
@@ -788,14 +827,14 @@ impl<S: State> Client<S> {
         crate::request(&self.inner.client, request, None).await
     }
 
-    /// Retrieves the current price for a market outcome token on a specific side.
+    /// Retrieves the current price for an exchange asset on a specific side.
     ///
     /// Returns the best available price for buying (BUY side) or selling (SELL side)
-    /// the specified token. This reflects the actual executable price on the orderbook.
+    /// the specified asset. This reflects the actual executable price on the orderbook.
     ///
     /// # Errors
     ///
-    /// Returns an error if the request fails or the token ID is invalid.
+    /// Returns an error if the request fails or the asset ID is invalid.
     pub async fn price(&self, request: &PriceRequest) -> Result<PriceResponse> {
         let params = request.query_params(None);
         let request = self
@@ -806,14 +845,14 @@ impl<S: State> Client<S> {
         crate::request(&self.inner.client, request, None).await
     }
 
-    /// Retrieves prices for multiple market outcome tokens on their specific sides.
+    /// Retrieves prices for multiple exchange assets on their specific sides.
     ///
     /// This is the batch version of [`Self::price`]. Allows querying prices
-    /// for many tokens at once, with each request specifying its own side (BUY or SELL).
+    /// for many assets at once, with each request specifying its own side (BUY or SELL).
     ///
     /// # Errors
     ///
-    /// Returns an error if the request fails or any token ID is invalid.
+    /// Returns an error if the request fails or any asset ID is invalid.
     pub async fn prices(&self, requests: &[PriceRequest]) -> Result<PricesResponse> {
         let request = self
             .client()
@@ -824,14 +863,14 @@ impl<S: State> Client<S> {
         crate::request(&self.inner.client, request, None).await
     }
 
-    /// Retrieves historical price data for a market outcome token.
+    /// Retrieves historical price data for an exchange asset.
     ///
     /// Returns time-series price data over a specified time range or interval.
     /// The `fidelity` parameter controls the granularity of data points returned.
     ///
     /// # Errors
     ///
-    /// Returns an error if the request fails or the token ID is invalid.
+    /// Returns an error if the request fails or the asset ID is invalid.
     pub async fn price_history(
         &self,
         request: &PriceHistoryRequest,
@@ -845,7 +884,7 @@ impl<S: State> Client<S> {
         crate::request(&self.inner.client, req.build()?, None).await
     }
 
-    /// Retrieves the bid-ask spread for a single market outcome token.
+    /// Retrieves the bid-ask spread for a single exchange asset.
     ///
     /// The spread is the difference between the best ask price and the best bid price,
     /// representing the cost of immediate execution. A smaller spread indicates higher
@@ -853,7 +892,7 @@ impl<S: State> Client<S> {
     ///
     /// # Errors
     ///
-    /// Returns an error if the request fails or the token ID is invalid.
+    /// Returns an error if the request fails or the asset ID is invalid.
     pub async fn spread(&self, request: &SpreadRequest) -> Result<SpreadResponse> {
         let params = request.query_params(None);
         let request = self
@@ -864,14 +903,14 @@ impl<S: State> Client<S> {
         crate::request(&self.inner.client, request, None).await
     }
 
-    /// Retrieves bid-ask spreads for multiple market outcome tokens.
+    /// Retrieves bid-ask spreads for multiple exchange assets.
     ///
     /// This is the batch version of [`Self::spread`], allowing efficient
-    /// retrieval of spread data for many tokens simultaneously.
+    /// retrieval of spread data for many assets simultaneously.
     ///
     /// # Errors
     ///
-    /// Returns an error if the request fails or any token ID is invalid.
+    /// Returns an error if the request fails or any asset ID is invalid.
     pub async fn spreads(&self, requests: &[SpreadRequest]) -> Result<SpreadsResponse> {
         let request = self
             .client()
@@ -882,31 +921,31 @@ impl<S: State> Client<S> {
         crate::request(&self.inner.client, request, None).await
     }
 
-    /// Retrieves the minimum tick size for a market outcome token.
+    /// Retrieves the minimum tick size for a CTF token or Polymarket V2 position.
     ///
-    /// The tick size defines the minimum price increment for orders on this token.
+    /// The tick size defines the minimum price increment for orders on this asset.
     /// Results are cached internally to reduce API calls. For example, a tick size
     /// of 0.01 means prices must be in increments of $0.01.
     ///
     /// # Errors
     ///
-    /// Returns an error if the request fails or the token ID is invalid.
-    pub async fn tick_size(&self, token_id: U256) -> Result<TickSizeResponse> {
-        if let Some(tick_size) = self.inner.tick_sizes.get(&token_id) {
+    /// Returns an error if the request fails or the asset ID is invalid.
+    pub async fn tick_size(&self, asset_id: U256) -> Result<TickSizeResponse> {
+        if let Some(tick_size) = self.inner.tick_sizes.get(&asset_id) {
             #[cfg(feature = "tracing")]
-            tracing::trace!(token_id = %token_id, tick_size = ?tick_size.value(), "cache hit: tick_size");
+            tracing::trace!(asset_id = %asset_id, tick_size = ?tick_size.value(), "cache hit: tick_size");
             return Ok(TickSizeResponse {
                 minimum_tick_size: *tick_size,
             });
         }
 
         #[cfg(feature = "tracing")]
-        tracing::trace!(token_id = %token_id, "cache miss: tick_size");
+        tracing::trace!(asset_id = %asset_id, "cache miss: tick_size");
 
         let request = self
             .client()
             .request(Method::GET, format!("{}tick-size", self.host()))
-            .query(&[("token_id", token_id.to_string())])
+            .query(&[("token_id", asset_id.to_string())])
             .build()?;
 
         let response =
@@ -914,10 +953,10 @@ impl<S: State> Client<S> {
 
         self.inner
             .tick_sizes
-            .insert(token_id, response.minimum_tick_size);
+            .insert(asset_id, response.minimum_tick_size);
 
         #[cfg(feature = "tracing")]
-        tracing::trace!(token_id = %token_id, "cached tick_size");
+        tracing::trace!(asset_id = %asset_id, "cached tick_size");
 
         Ok(response)
     }
@@ -959,36 +998,36 @@ impl<S: State> Client<S> {
         Ok(response)
     }
 
-    /// Retrieves the trading fee rate for a market outcome token.
+    /// Retrieves the trading fee rate for a CTF token or Polymarket V2 position.
     ///
-    /// Returns the fee rate in basis points (bps) charged on trades for this token.
+    /// Returns the fee rate in basis points (bps) charged on trades for this asset.
     /// For example, 10 bps = 0.10% fee. Results are cached internally to reduce API calls.
     ///
     /// # Errors
     ///
-    /// Returns an error if the request fails or the token ID is invalid.
-    pub async fn fee_rate_bps(&self, token_id: U256) -> Result<FeeRateResponse> {
-        if let Some(cached) = self.inner.fee_rate_bps.get(&token_id) {
+    /// Returns an error if the request fails or the asset ID is invalid.
+    pub async fn fee_rate_bps(&self, asset_id: U256) -> Result<FeeRateResponse> {
+        if let Some(cached) = self.inner.fee_rate_bps.get(&asset_id) {
             #[cfg(feature = "tracing")]
-            tracing::trace!(token_id = %token_id, base_fee = cached.base_fee, "cache hit: fee_rate_bps");
+            tracing::trace!(asset_id = %asset_id, base_fee = cached.base_fee, "cache hit: fee_rate_bps");
             return Ok(cached.clone());
         }
 
         #[cfg(feature = "tracing")]
-        tracing::trace!(token_id = %token_id, "cache miss: fee_rate_bps");
+        tracing::trace!(asset_id = %asset_id, "cache miss: fee_rate_bps");
 
         let request = self
             .client()
             .request(Method::GET, format!("{}fee-rate", self.host()))
-            .query(&[("token_id", token_id.to_string())])
+            .query(&[("token_id", asset_id.to_string())])
             .build()?;
 
         let response = crate::request::<FeeRateResponse>(&self.inner.client, request, None).await?;
 
-        self.inner.fee_rate_bps.insert(token_id, response.clone());
+        self.inner.fee_rate_bps.insert(asset_id, response.clone());
 
         #[cfg(feature = "tracing")]
-        tracing::trace!(token_id = %token_id, "cached fee_rate_bps");
+        tracing::trace!(asset_id = %asset_id, "cached fee_rate_bps");
 
         Ok(response)
     }
@@ -1018,14 +1057,14 @@ impl<S: State> Client<S> {
         Ok(market_fee)
     }
 
-    /// Returns the V2 platform-fee exponent (`fd.e`) for `token_id`. Defaults to `0` on
+    /// Returns the V2/V3 platform-fee exponent (`fd.e`) for `asset_id`. Defaults to `0` on
     /// legacy or fee-free markets.
     ///
     /// # Errors
     ///
     /// Returns an error if market metadata cannot be resolved.
-    pub async fn fee_exponent(&self, token_id: U256) -> Result<u32> {
-        Ok(self.fee_info(token_id).await?.exponent)
+    pub async fn fee_exponent(&self, asset_id: U256) -> Result<u32> {
+        Ok(self.fee_info(asset_id).await?.exponent)
     }
 
     /// Checks if the current IP address is geoblocked from accessing Polymarket.
@@ -1050,7 +1089,7 @@ impl<S: State> Client<S> {
     ///
     /// #[tokio::main]
     /// async fn main() -> anyhow::Result<()> {
-    ///     let client = Client::new("https://clob-v2.polymarket.com", Config::default())?;
+    ///     let client = Client::new("https://clob.polymarket.com", Config::default())?;
     ///
     ///     let geoblock = client.check_geoblock().await?;
     ///
@@ -1084,7 +1123,7 @@ impl<S: State> Client<S> {
         crate::request(&self.inner.client, request, None).await
     }
 
-    /// Retrieves the full orderbook for a market outcome token.
+    /// Retrieves the full orderbook for a CTF token or Polymarket V2 position.
     ///
     /// Returns all active bids and asks at various price levels, showing
     /// the depth of liquidity available in the market. This includes the
@@ -1092,7 +1131,7 @@ impl<S: State> Client<S> {
     ///
     /// # Errors
     ///
-    /// Returns an error if the request fails or the token ID is invalid.
+    /// Returns an error if the request fails or the asset ID is invalid.
     pub async fn order_book(
         &self,
         request: &OrderBookSummaryRequest,
@@ -1106,14 +1145,14 @@ impl<S: State> Client<S> {
         crate::request(&self.inner.client, request, None).await
     }
 
-    /// Retrieves orderbooks for multiple market outcome tokens.
+    /// Retrieves orderbooks for multiple CTF tokens or Polymarket V2 positions.
     ///
     /// This is the batch version of [`Self::order_book`], allowing efficient
-    /// retrieval of orderbook data for many tokens in a single request.
+    /// retrieval of orderbook data for many assets in a single request.
     ///
     /// # Errors
     ///
-    /// Returns an error if the request fails or any token ID is invalid.
+    /// Returns an error if the request fails or any asset ID is invalid.
     pub async fn order_books(
         &self,
         requests: &[OrderBookSummaryRequest],
@@ -1136,14 +1175,14 @@ impl<S: State> Client<S> {
         book.hash()
     }
 
-    /// Retrieves the price of the most recent trade for a market outcome token.
+    /// Retrieves the most recent trade price for a CTF token or Polymarket V2 position.
     ///
     /// Returns the last executed trade price, which represents the most recent
     /// market consensus price. This is useful for tracking real-time price movements.
     ///
     /// # Errors
     ///
-    /// Returns an error if the request fails or the token ID is invalid.
+    /// Returns an error if the request fails or the asset ID is invalid.
     pub async fn last_trade_price(
         &self,
         request: &LastTradePriceRequest,
@@ -1160,14 +1199,14 @@ impl<S: State> Client<S> {
         crate::request(&self.inner.client, request, None).await
     }
 
-    /// Retrieves the last trade prices for multiple market outcome tokens.
+    /// Retrieves the last trade prices for multiple CTF tokens or Polymarket V2 positions.
     ///
     /// This is the batch version of [`Self::last_trade_price`], returning
     /// the most recent executed trade price for each requested token.
     ///
     /// # Errors
     ///
-    /// Returns an error if the request fails or any token ID is invalid.
+    /// Returns an error if the request fails or any asset ID is invalid.
     pub async fn last_trades_prices(
         &self,
         token_ids: &[LastTradePriceRequest],
@@ -1371,55 +1410,57 @@ impl<S: State> Client<S> {
         Ok(response)
     }
 
-    /// Primes the tick-size, neg-risk, and fee caches for `token_id` from
+    /// Primes the tick-size, neg-risk, and fee caches for `asset_id` from
     /// `/clob-markets/{id}`, resolving the condition via `/markets-by-token` if needed.
     ///
     /// # Errors
     ///
     /// Returns an error if the market lookup or the clob-market-info fetch fails.
-    pub(crate) async fn ensure_market_info_cached(&self, token_id: U256) -> Result<()> {
-        if self.inner.fee_infos.contains_key(&token_id) {
+    pub(crate) async fn ensure_market_info_cached(&self, asset_id: U256) -> Result<()> {
+        if self.inner.fee_infos.contains_key(&asset_id) {
             return Ok(());
         }
-        let condition_id = if let Some(cid) = self.inner.token_condition_map.get(&token_id) {
+        let condition_id = if let Some(cid) = self.inner.token_condition_map.get(&asset_id) {
             *cid
         } else {
-            let market = self.market_by_token(token_id).await?;
+            let market = self.market_by_token(asset_id).await?;
             self.inner
                 .token_condition_map
-                .insert(token_id, market.condition_id);
+                .insert(asset_id, market.condition_id);
             market.condition_id
         };
         self.clob_market_info(&condition_id.to_string()).await?;
         Ok(())
     }
 
-    /// Returns V2 fee parameters for `token_id`, priming the cache as needed.
+    /// Returns V2/V3 fee parameters for `asset_id`, priming the cache as needed.
     ///
     /// # Errors
     ///
     /// Returns an error if market metadata cannot be resolved.
-    pub async fn fee_info(&self, token_id: U256) -> Result<FeeInfo> {
-        self.ensure_market_info_cached(token_id).await?;
+    pub async fn fee_info(&self, asset_id: U256) -> Result<FeeInfo> {
+        self.ensure_market_info_cached(asset_id).await?;
         Ok(self
             .inner
             .fee_infos
-            .get(&token_id)
+            .get(&asset_id)
             .map(|e| *e)
             .unwrap_or_default())
     }
 
-    /// Looks up a market by token ID.
+    /// Looks up a market by CTF token ID or Polymarket V2 position ID.
+    ///
+    /// The endpoint retains its protocol-defined `markets-by-token` name for both asset kinds.
     ///
     /// # Errors
     ///
-    /// Returns an error if the request fails or the token ID is invalid.
-    pub async fn market_by_token(&self, token_id: U256) -> Result<MarketByTokenResponse> {
+    /// Returns an error if the request fails or the asset ID is invalid.
+    pub async fn market_by_token(&self, asset_id: U256) -> Result<MarketByTokenResponse> {
         let request = self
             .client()
             .request(
                 Method::GET,
-                format!("{}markets-by-token/{token_id}", self.host()),
+                format!("{}markets-by-token/{asset_id}", self.host()),
             )
             .build()?;
 
@@ -1484,7 +1525,7 @@ impl Client<Unauthenticated> {
     ///
     /// # Arguments
     ///
-    /// * `host` - The CLOB API URL (e.g., <https://clob-v2.polymarket.com>)
+    /// * `host` - The CLOB API URL (e.g., <https://clob.polymarket.com>)
     /// * `config` - Client configuration options
     ///
     /// # Errors
@@ -1497,7 +1538,7 @@ impl Client<Unauthenticated> {
     /// use polymarket_client_sdk_v2::clob::{Client, Config};
     ///
     /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-    /// let client = Client::new("https://clob-v2.polymarket.com", Config::default())?;
+    /// let client = Client::new("https://clob.polymarket.com", Config::default())?;
     /// # Ok(())
     /// # }
     /// ```
@@ -1556,7 +1597,7 @@ impl Client<Unauthenticated> {
     /// use std::str::FromStr;
     ///
     /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-    /// let client = Client::new("https://clob-v2.polymarket.com", Config::default())?;
+    /// let client = Client::new("https://clob.polymarket.com", Config::default())?;
     /// let signer = LocalSigner::from_str("0x...")?;
     ///
     /// let authenticated_client = client
@@ -1748,8 +1789,9 @@ impl<K: Kind> Client<Authenticated<K>> {
     /// Signs the provided [`SignableOrder`] using EIP-712 typed data signing.
     ///
     /// The EIP-712 domain and verifying contract are selected from the order's version:
-    /// V2 orders sign against `exchange_v2` with domain version `"2"`; V1 orders sign
-    /// against the legacy `exchange` (or neg-risk variant) with domain version `"1"`.
+    /// V3 position orders sign against `exchange_v3` with domain version `"3"`; V2 token orders
+    /// sign against `exchange_v2` with domain version `"2"`; V1 token orders sign against the
+    /// legacy `exchange` (or neg-risk variant) with domain version `"1"`.
     #[expect(
         clippy::missing_panics_doc,
         reason = "No need to publicly document as we are guarded by the typestate pattern. \
@@ -1769,51 +1811,28 @@ impl<K: Kind> Client<Authenticated<K>> {
             .chain_id()
             .expect("Validated not none in `authenticate`");
 
-        let token_id = match &payload {
+        let asset_id = match &payload {
             OrderPayload::V1(p) => p.order.tokenId,
-            OrderPayload::V2(p) => p.order.tokenId,
+            OrderPayload::V2(p) | OrderPayload::V3(p) => p.order.tokenId,
         };
-        let neg_risk = self.neg_risk(token_id).await?.neg_risk;
-        let config = contract_config(chain_id, neg_risk)
-            .ok_or(Error::missing_contract_config(chain_id, neg_risk))?;
-
+        let is_v3 = matches!(&payload, OrderPayload::V3(_));
+        let neg_risk = if is_v3 {
+            false
+        } else {
+            self.neg_risk(asset_id).await?.neg_risk
+        };
+        let domain = payload.exchange_domain(chain_id, neg_risk)?;
         let signature = match &payload {
-            OrderPayload::V2(p) => {
-                let exchange = config.exchange_v2.ok_or_else(|| {
-                    Error::validation(format!(
-                        "No V2 exchange contract configured for chain_id={chain_id}, neg_risk={neg_risk}"
-                    ))
-                })?;
-                let domain = Eip712Domain {
-                    name: ORDER_NAME,
-                    version: VERSION_V2,
-                    chain_id: Some(U256::from(chain_id)),
-                    verifying_contract: Some(exchange),
-                    ..Eip712Domain::default()
-                };
-                if p.order.signatureType == SignatureType::Poly1271 as u8 {
-                    self.sign_poly1271_order(signer, &p.order, &domain, chain_id)
-                        .await?
-                } else {
-                    signer
-                        .sign_hash(&p.order.eip712_signing_hash(&domain))
-                        .await?
-                        .into()
-                }
-            }
-            OrderPayload::V1(p) => {
-                let domain = Eip712Domain {
-                    name: ORDER_NAME,
-                    version: VERSION_V1,
-                    chain_id: Some(U256::from(chain_id)),
-                    verifying_contract: Some(config.exchange),
-                    ..Eip712Domain::default()
-                };
-                signer
-                    .sign_hash(&p.order.eip712_signing_hash(&domain))
+            OrderPayload::V2(p) | OrderPayload::V3(p)
+                if p.order.signatureType == SignatureType::Poly1271 as u8 =>
+            {
+                self.sign_poly1271_order(signer, &p.order, &domain, chain_id)
                     .await?
-                    .into()
             }
+            _ => signer
+                .sign_hash(&payload.hash_in_domain(&domain))
+                .await?
+                .into(),
         };
 
         Ok(SignedOrder {
@@ -1885,14 +1904,12 @@ impl<K: Kind> Client<Authenticated<K>> {
     /// - The order price/size violates market rules
     /// - The request fails
     ///
-    /// When the order matches, the response carries the settlement
-    /// transaction hashes of its fills in
-    /// [`transaction_hashes`](PostOrderResponse::transaction_hashes), resolved
-    /// on a best-effort basis. If a hash is not available yet, the fill's
-    /// trade can be followed via
-    /// [`trade_ids`](PostOrderResponse::trade_ids).
+    /// Returns as soon as the order is matched or placed; it does not wait for
+    /// settlement. A matched order's fills are identified by
+    /// [`trade_ids`](PostOrderResponse::trade_ids), and their settlement
+    /// transaction hashes arrive later on the user feed (`CONFIRMED`) and in
+    /// [`Self::trades`].
     pub async fn post_order(&self, order: SignedOrder) -> Result<PostOrderResponse> {
-        let defer_exec = order.defer_exec == Some(true);
         let request = self
             .client()
             .request(Method::POST, format!("{}order", self.host()))
@@ -1902,11 +1919,7 @@ impl<K: Kind> Client<Authenticated<K>> {
 
         let result = crate::request(&self.inner.client, request, Some(headers)).await;
         self.invalidate_version_if_mismatch(&result).await;
-        let response = result?;
-        if defer_exec {
-            return Ok(response);
-        }
-        Ok(self.resolve_transaction_hashes(response).await)
+        result
     }
 
     /// Posts multiple signed orders to the orderbook in a single request.
@@ -1919,10 +1932,6 @@ impl<K: Kind> Client<Authenticated<K>> {
     ///
     /// Returns an error if any order fails validation or the request fails.
     pub async fn post_orders(&self, orders: Vec<SignedOrder>) -> Result<Vec<PostOrderResponse>> {
-        let defer_exec: Vec<bool> = orders
-            .iter()
-            .map(|order| order.defer_exec == Some(true))
-            .collect();
         let request = self
             .client()
             .request(Method::POST, format!("{}orders", self.host()))
@@ -1932,98 +1941,7 @@ impl<K: Kind> Client<Authenticated<K>> {
 
         let result = crate::request(&self.inner.client, request, Some(headers)).await;
         self.invalidate_version_if_mismatch(&result).await;
-        let mut responses: Vec<PostOrderResponse> = result?;
-
-        // Resolve all batch entries against a single polling window so a
-        // degraded pipeline delays the batch by at most one timeout, not one
-        // timeout per matched order.
-        let pending_trade_ids: Vec<String> = responses
-            .iter()
-            .enumerate()
-            .filter(|(index, response)| {
-                !defer_exec.get(*index).copied().unwrap_or(false)
-                    && response.transaction_hashes.is_empty()
-            })
-            .flat_map(|(_, response)| response.trade_ids.iter().cloned())
-            .collect();
-        if pending_trade_ids.is_empty() {
-            return Ok(responses);
-        }
-
-        let resolved_trades = self.wait_for_resolved_trades(&pending_trade_ids).await;
-        for (index, response) in responses.iter_mut().enumerate() {
-            if defer_exec.get(index).copied().unwrap_or(false)
-                || !response.transaction_hashes.is_empty()
-            {
-                continue;
-            }
-            let hashes = transaction_hashes_for(&response.trade_ids, &resolved_trades);
-            if !hashes.is_empty() {
-                response.transaction_hashes = hashes;
-            }
-        }
-        Ok(responses)
-    }
-
-    // Polls the given trades until every one reaches a terminal execution
-    // outcome (it carries a settlement transaction hash or its status is
-    // FAILED) or the polling window elapses. Best-effort: returns whatever
-    // trades resolved in time and never fails.
-    async fn wait_for_resolved_trades(&self, trade_ids: &[String]) -> Vec<TradeResponse> {
-        let mut ids: Vec<&String> = Vec::new();
-        for id in trade_ids {
-            if !id.is_empty() && !ids.contains(&id) {
-                ids.push(id);
-            }
-        }
-        if ids.is_empty() {
-            return Vec::new();
-        }
-
-        let mut resolved: Vec<Option<TradeResponse>> = vec![None; ids.len()];
-        let deadline = Instant::now() + RESOLVE_TRADES_TIMEOUT;
-
-        loop {
-            for (index, id) in ids.iter().enumerate() {
-                if resolved[index].is_some() {
-                    continue;
-                }
-                let request = TradesRequest::builder().id((*id).clone()).build();
-                let Ok(page) = self.trades(&request, None).await else {
-                    continue;
-                };
-                resolved[index] = page
-                    .data
-                    .into_iter()
-                    .find(|trade| trade.id == **id && is_trade_resolved(trade));
-            }
-
-            if resolved.iter().all(Option::is_some) || Instant::now() >= deadline {
-                return resolved.into_iter().flatten().collect();
-            }
-            tokio::time::sleep(RESOLVE_TRADES_POLL_INTERVAL).await;
-        }
-    }
-
-    // Fills `transaction_hashes` on an order response whose trades executed
-    // asynchronously (the server returned trade IDs without hashes), by
-    // polling the trades until they resolve. Best-effort: on timeout the
-    // response is returned with whatever hashes resolved, which may be none.
-    // Trades that failed execution never contribute a hash.
-    async fn resolve_transaction_hashes(
-        &self,
-        mut response: PostOrderResponse,
-    ) -> PostOrderResponse {
-        if !response.transaction_hashes.is_empty() || response.trade_ids.is_empty() {
-            return response;
-        }
-
-        let resolved_trades = self.wait_for_resolved_trades(&response.trade_ids).await;
-        let hashes = transaction_hashes_for(&response.trade_ids, &resolved_trades);
-        if !hashes.is_empty() {
-            response.transaction_hashes = hashes;
-        }
-        response
+        result
     }
 
     async fn invalidate_version_if_mismatch<T>(&self, result: &Result<T>) {
@@ -2031,7 +1949,7 @@ impl<K: Kind> Client<Authenticated<K>> {
         let Some(status) = err.downcast_ref::<crate::error::Status>() else {
             return;
         };
-        if status.message.contains(ORDER_VERSION_MISMATCH_ERROR) {
+        if rejected_version(status) {
             let _: Result<u32> = self.resolve_version(true).await;
         }
     }
@@ -2049,18 +1967,25 @@ impl<K: Kind> Client<Authenticated<K>> {
 
     /// Retrieves a paginated list of orders matching the specified criteria.
     ///
-    /// Returns orders filtered by token ID, market condition, or other parameters
-    /// specified in the request. Use the `next_cursor` from the response to fetch
-    /// subsequent pages.
+    /// Returns orders filtered by asset ID, market condition, or other parameters
+    /// specified in the request. Filtering by `asset_id` also requires `market`.
+    /// Use the `next_cursor` from the response to fetch subsequent pages.
     ///
     /// # Errors
     ///
-    /// Returns an error if the request fails.
+    /// Returns a validation error if `asset_id` is set without `market`, or an
+    /// error if the request fails.
     pub async fn orders(
         &self,
         request: &OrdersRequest,
         next_cursor: Option<String>,
     ) -> Result<Page<OpenOrderResponse>> {
+        if request.asset_id.is_some() && request.market.is_none() {
+            return Err(Error::validation(
+                "market is required when filtering orders by asset_id",
+            ));
+        }
+
         let params = request.query_params(next_cursor.as_deref());
         let request = self
             .client()
@@ -3033,6 +2958,7 @@ impl<K: Kind> Client<Authenticated<K>> {
             funder: self.inner.funder,
             salt_generator: self.inner.salt_generator,
             token_id: None,
+            position_id: None,
             price: None,
             size: None,
             amount: None,
@@ -3064,5 +2990,36 @@ mod tests {
     #[test]
     fn client_default_should_succeed() {
         _ = Client::default();
+    }
+}
+
+#[cfg(test)]
+mod explicit_rejections {
+    use super::rejected_version;
+    use crate::error::{Error, Status};
+    use reqwest::{Method, StatusCode};
+
+    #[test]
+    fn ambiguous_response_never_grants_post_retry() {
+        for (code, body, expected) in [
+            (StatusCode::BAD_REQUEST, "order_version_mismatch", true),
+            (
+                StatusCode::BAD_REQUEST,
+                r#"{"error":"order_version_mismatch"}"#,
+                true,
+            ),
+            (StatusCode::BAD_GATEWAY, "order_version_mismatch", false),
+            (
+                StatusCode::BAD_REQUEST,
+                "unrelated: order_version_mismatch",
+                false,
+            ),
+        ] {
+            let error = Error::status(code, Method::POST, "/order".into(), body);
+            assert_eq!(
+                rejected_version(error.downcast_ref::<Status>().unwrap()),
+                expected
+            );
+        }
     }
 }

@@ -284,6 +284,22 @@ fn format_value(value: Option<&Value>) -> String {
     }
 }
 
+#[cfg(any(feature = "gamma", feature = "clob", feature = "data"))]
+pub(crate) fn parse_id<E: serde::de::Error>(s: &str) -> Result<crate::types::U256, E> {
+    if s.is_empty() || !s.bytes().all(|x| x.is_ascii_digit()) {
+        return Err(E::custom("expected a decimal asset ID"));
+    }
+    crate::types::U256::from_str_radix(s, 10).map_err(E::custom)
+}
+
+#[cfg(any(feature = "clob", feature = "data"))]
+pub(crate) fn decimal_id<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<crate::types::U256, D::Error> {
+    let value = <std::borrow::Cow<'de, str> as serde::Deserialize>::deserialize(d)?;
+    parse_id(&value)
+}
+
 #[cfg(test)]
 mod tests {
     // Imports for tracing-gated tests in the outer module

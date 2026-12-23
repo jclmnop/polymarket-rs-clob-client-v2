@@ -65,8 +65,8 @@ use crate::{Result, ToQueryParams as _};
 /// ```
 #[derive(Clone, Debug)]
 pub struct Client {
-    host: Url,
-    client: ReqwestClient,
+    pub(super) host: Url,
+    pub(super) client: ReqwestClient,
 }
 
 impl Default for Client {

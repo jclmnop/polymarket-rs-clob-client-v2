@@ -30,6 +30,7 @@
 
 use serde::{Deserialize, Serialize};
 
+mod assets;
 pub mod request;
 pub mod response;
 

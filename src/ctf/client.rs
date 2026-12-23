@@ -31,6 +31,8 @@
     reason = "Alloy sol! macro generates code that triggers these lints"
 )]
 
+pub mod nex;
+
 use std::marker::PhantomData;
 
 use alloy::contract::CallBuilder;
@@ -156,7 +158,9 @@ sol! {
 #[non_exhaustive]
 #[derive(Clone, Debug)]
 pub struct Client<P: Provider> {
+    binary_positions: bool,
     contract: IConditionalTokens::IConditionalTokensInstance<P>,
+    collateral_adapter: Option<IConditionalTokens::IConditionalTokensInstance<P>>,
     neg_risk_adapter: Option<INegRiskAdapter::INegRiskAdapterInstance<P>>,
     proxy_factory: Option<IProxyFactory::IProxyFactoryInstance<P>>,
     provider: P,
@@ -164,6 +168,14 @@ pub struct Client<P: Provider> {
 }
 
 impl<P: Provider + Clone> Client<P> {
+    // Read condition/collection/position IDs from CTF itself. pUSD writes
+    // must go through the configured collateral adapter, never a fallback.
+    fn collateral_adapter(&self) -> Result<&IConditionalTokens::IConditionalTokensInstance<P>> {
+        self.collateral_adapter.as_ref().ok_or_else(|| {
+            CtfError::ContractCall("CTF collateral adapter unavailable".to_owned()).into()
+        })
+    }
+
     /// Creates a new CTF client for the specified chain.
     ///
     /// # Arguments
@@ -182,17 +194,18 @@ impl<P: Provider + Clone> Client<P> {
         })?;
         let wallet_contract_config = wallet_contract_config(chain_id);
 
-        let ctf_address = config.conditional_tokens_adapter.ok_or_else(|| {
-            CtfError::ContractCall(format!("CTF adapter not available on chain ID {chain_id}"))
-        })?;
-        let contract = IConditionalTokens::new(ctf_address, provider.clone());
+        let contract = IConditionalTokens::new(config.conditional_tokens, provider.clone());
         let proxy_factory = wallet_contract_config.and_then(|cfg| {
             cfg.proxy_factory
                 .map(|address| IProxyFactory::new(address, provider.clone()))
         });
 
         Ok(Self {
+            binary_positions: chain_id == crate::POLYGON,
             contract,
+            collateral_adapter: config
+                .conditional_tokens_adapter
+                .map(|address| IConditionalTokens::new(address, provider.clone())),
             neg_risk_adapter: None,
             proxy_factory,
             provider,
@@ -242,7 +255,11 @@ impl<P: Provider + Clone> Client<P> {
         });
 
         Ok(Self {
+            binary_positions: false,
             contract,
+            collateral_adapter: config
+                .conditional_tokens_adapter
+                .map(|address| IConditionalTokens::new(address, provider.clone())),
             neg_risk_adapter,
             proxy_factory,
             provider,
@@ -361,7 +378,7 @@ impl<P: Provider + Clone> Client<P> {
         &self,
         request: &SplitPositionRequest,
     ) -> Result<SplitPositionResponse> {
-        let call = self.contract.splitPosition(
+        let call = self.collateral_adapter()?.splitPosition(
             request.collateral_token,
             request.parent_collection_id,
             request.condition_id,
@@ -409,7 +426,7 @@ impl<P: Provider + Clone> Client<P> {
         &self,
         request: &MergePositionsRequest,
     ) -> Result<MergePositionsResponse> {
-        let call = self.contract.mergePositions(
+        let call = self.collateral_adapter()?.mergePositions(
             request.collateral_token,
             request.parent_collection_id,
             request.condition_id,
@@ -457,7 +474,7 @@ impl<P: Provider + Clone> Client<P> {
         &self,
         request: &RedeemPositionsRequest,
     ) -> Result<RedeemPositionsResponse> {
-        let call = self.contract.redeemPositions(
+        let call = self.collateral_adapter()?.redeemPositions(
             request.collateral_token,
             request.parent_collection_id,
             request.condition_id,

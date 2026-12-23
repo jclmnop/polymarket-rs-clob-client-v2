@@ -4,6 +4,7 @@
 )]
 
 pub mod client;
+pub mod continuity;
 pub mod interest;
 pub mod subscription;
 pub mod types;

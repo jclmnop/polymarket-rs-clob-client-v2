@@ -196,6 +196,7 @@ pub struct MarketByTokenResponse {
 #[derive(Debug, Serialize, Deserialize, Clone, Builder, PartialEq)]
 #[builder(on(String, into))]
 pub struct MarketResponse {
+    pub version: Option<String>,
     pub enable_order_book: bool,
     pub active: bool,
     pub closed: bool,
@@ -365,6 +366,11 @@ pub struct OpenOrderResponse {
     pub original_size: Decimal,
     pub size_matched: Decimal,
     pub price: Decimal,
+    /// Deprecated. The API may omit this field, in which case it is empty. An empty
+    /// list does not mean the order has no fills. Use `size_matched` for the
+    /// cumulative filled quantity, or [`Client::trades`](crate::clob::Client::trades)
+    /// for individual fills, matching `taker_order_id` or a maker order's `order_id`
+    /// to this order's `id`.
     #[serde(default)]
     #[serde_as(deserialize_as = "DefaultOnNull")]
     pub associate_trades: Vec<String>,
@@ -409,6 +415,10 @@ pub struct TradeResponse {
     pub status: TradeStatusType,
     #[serde_as(as = "TimestampSeconds<String>")]
     pub match_time: DateTime<Utc>,
+    /// Match time in Unix epoch microseconds as a digit string, or `None` for
+    /// trades matched before microsecond match times were recorded.
+    #[serde(default)]
+    pub match_time_micro: Option<String>,
     #[serde_as(as = "TimestampSeconds<String>")]
     pub last_update: DateTime<Utc>,
     pub outcome: String,
@@ -768,7 +778,7 @@ pub struct FeeDetails {
 #[non_exhaustive]
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct ClobToken {
-    #[serde(rename = "t")]
+    #[serde(rename = "t", deserialize_with = "crate::serde_helpers::decimal_id")]
     pub token_id: U256,
     #[serde(rename = "o")]
     pub outcome: String,

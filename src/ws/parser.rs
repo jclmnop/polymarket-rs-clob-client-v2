@@ -279,9 +279,11 @@ fn consume<M, P>(
                     }
                     Err(error) => {
                         #[cfg(feature = "tracing")]
-                        tracing::warn!(%error, "Failed to parse WebSocket message");
-                        #[cfg(not(feature = "tracing"))]
-                        let _error = error;
+                        tracing::warn!("Failed to parse subscribed WebSocket message");
+                        drop(error);
+                        if parser.terminate_on_error() {
+                            break;
+                        }
                     }
                 }
             }

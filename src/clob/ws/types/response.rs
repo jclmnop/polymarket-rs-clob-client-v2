@@ -69,8 +69,13 @@ impl WsMessage {
 #[serde_as]
 #[derive(Debug, Clone, Deserialize, Builder)]
 pub struct BookUpdate {
+    pub tick_size: Option<Decimal>,
+    pub version: Option<String>,
     /// Asset/token identifier
     pub asset_id: U256,
+    /// Sequence scope on the market channel. An older snapshot can omit the cursor.
+    pub epoch: Option<uuid::Uuid>,
+    pub seq: Option<u64>,
     /// Market condition ID
     pub market: B256,
     /// Unix timestamp in milliseconds
@@ -116,6 +121,9 @@ pub struct PriceChange {
 pub struct PriceChangeBatchEntry {
     /// Asset/token identifier
     pub asset_id: U256,
+    /// Sequence scope on the market channel. An older snapshot can omit the cursor.
+    pub epoch: Option<uuid::Uuid>,
+    pub seq: Option<u64>,
     /// New price
     pub price: Decimal,
     /// Total size affected by this price change (if provided)
@@ -360,6 +368,10 @@ pub struct TradeMessage {
     #[serde(default, alias = "match_time")]
     #[serde_as(as = "Option<DisplayFromStr>")]
     pub matchtime: Option<i64>,
+    /// Match time in Unix epoch microseconds as a digit string, or `None` for
+    /// trades matched before microsecond match times were recorded.
+    #[serde(default)]
+    pub match_time_micro: Option<String>,
     /// Unix timestamp of event
     #[serde(default)]
     #[serde_as(as = "Option<DisplayFromStr>")]
@@ -441,7 +453,8 @@ pub struct OrderMessage {
     #[serde(default)]
     #[serde_as(as = "Option<DisplayFromStr>")]
     pub timestamp: Option<i64>,
-    /// Associated trade IDs
+    /// Deprecated. Associated trade IDs, which the API may omit. Use `size_matched`
+    /// to track fills.
     #[serde(default)]
     pub associate_trades: Option<Vec<String>>,
     /// Order status
@@ -507,10 +520,18 @@ pub fn parse_if_interested(
     bytes: &[u8],
     interest: &MessageInterest,
 ) -> crate::Result<Vec<WsMessage>> {
+    parse_frame(bytes, interest, false)
+}
+
+pub(crate) fn parse_frame(
+    bytes: &[u8],
+    interest: &MessageInterest,
+    strict: bool,
+) -> crate::Result<Vec<WsMessage>> {
     if first_token(bytes) == Some(b'[') {
         let mut deserializer = serde_json::Deserializer::from_slice(bytes);
         let messages = deserializer
-            .deserialize_seq(InterestedBatch(*interest))
+            .deserialize_seq(InterestedBatch(*interest, strict))
             .map_err(frame_error)?;
         deserializer.end().map_err(frame_error)?;
         Ok(messages)
@@ -576,7 +597,7 @@ fn parse_interested_object(
     Ok(Some(message))
 }
 
-struct InterestedBatch(MessageInterest);
+struct InterestedBatch(MessageInterest, bool);
 
 impl<'de> serde::de::Visitor<'de> for InterestedBatch {
     type Value = Vec<WsMessage>;
@@ -593,6 +614,11 @@ impl<'de> serde::de::Visitor<'de> for InterestedBatch {
             match parse_interested_object(raw.get().as_bytes(), self.0) {
                 Ok(Some(message)) => messages.push(message),
                 Ok(None) => {}
+                Err(_) if self.1 => {
+                    return Err(serde::de::Error::custom(
+                        "invalid subscribed event in batch",
+                    ));
+                }
                 Err(error) => {
                     #[cfg(feature = "tracing")]
                     warn!(error = %error, "Skipping invalid WS event in batch");

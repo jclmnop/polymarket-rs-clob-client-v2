@@ -21,3 +21,35 @@ pub use rust_decimal::Decimal;
 /// let price = dec!(0.55);
 /// ```
 pub use rust_decimal_macros::dec;
+
+/// Market ledger, independent of CLOB server and order payload versions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[non_exhaustive]
+pub enum MarketProtocol {
+    #[serde(rename = "v1")]
+    Ctf,
+    #[serde(rename = "v2")]
+    Position,
+}
+
+impl MarketProtocol {
+    /// # Errors
+    /// Missing or unknown versions cannot select a trading or settlement path.
+    pub fn parse(value: Option<&str>) -> crate::Result<Self> {
+        match value {
+            Some("v1") => Ok(Self::Ctf),
+            Some("v2") => Ok(Self::Position),
+            _ => Err(crate::error::Error::validation(
+                "missing or unsupported market protocol",
+            )),
+        }
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ctf => "v1",
+            Self::Position => "v2",
+        }
+    }
+}

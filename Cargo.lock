@@ -3656,6 +3656,7 @@ dependencies = [
  "rtrb",
  "rust_decimal",
  "rust_decimal_macros",
+ "rustls 0.23.38",
  "secrecy",
  "serde",
  "serde_html_form",
@@ -3674,6 +3675,7 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]

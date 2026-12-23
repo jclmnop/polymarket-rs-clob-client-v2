@@ -1,0 +1,129 @@
+{
+  "gamma": {
+    "id": "7980754",
+    "conditionId": "0x01ee2e26ab71d0f05a6482d854cb3baacb000000000000000000000000000000",
+    "slug": "btc-updown-5m-1798016400",
+    "version": "v2",
+    "positionIds": [
+      "873140972865670707374329151219019729847230412973887763873657949244222341120",
+      "873140972865670707374329151219019729847230412973887763873657949244222341121"
+    ],
+    "clobTokenIds": "[\"873140972865670707374329151219019729847230412973887763873657949244222341120\", \"873140972865670707374329151219019729847230412973887763873657949244222341121\"]",
+    "outcomes": "[\"Up\", \"Down\"]",
+    "outcomePrices": "[\"0.495\", \"0.505\"]",
+    "resolutionStatus": "active",
+    "resolutionSource": "https://data.chain.link/streams/btc-usd-twap-60s-streams",
+    "startDate": "2026-12-22T09:00:50Z",
+    "eventStartTime": "2026-12-23T09:00:00Z",
+    "endDate": "2026-12-23T09:05:00Z",
+    "cryptoMarketConfig": {
+      "id": "btc-5m-twap-60",
+      "asset": "btc",
+      "duration": "5m",
+      "twapEnabled": true,
+      "twapLookbackSeconds": 60
+    },
+    "cryptoMarketConfigId": "btc-5m-twap-60",
+    "closed": false,
+    "active": true,
+    "acceptingOrders": true,
+    "orderMinSize": 5,
+    "orderPriceMinTickSize": 0.01,
+    "feesEnabled": true,
+    "feeSchedule": {
+      "exponent": 1,
+      "rate": 0.05,
+      "takerOnly": true,
+      "rebateRate": 0.2
+    },
+    "negRisk": false
+  },
+  "clob": {
+    "r": {
+      "mi": 50,
+      "ma": 4.5,
+      "moas": 30
+    },
+    "t": [
+      {
+        "t": "873140972865670707374329151219019729847230412973887763873657949244222341120",
+        "o": "Up"
+      },
+      {
+        "t": "873140972865670707374329151219019729847230412973887763873657949244222341121",
+        "o": "Down"
+      }
+    ],
+    "c": "0x01ee2e26ab71d0f05a6482d854cb3baacb000000000000000000000000000000",
+    "mos": 5,
+    "mts": 0.01,
+    "mbf": 1000,
+    "tbf": 1000,
+    "ao": true,
+    "aot": "2026-12-22T09:00:50Z",
+    "itode": true,
+    "fd": {
+      "r": 0.05,
+      "e": 1,
+      "to": true
+    },
+    "v": "v2"
+  },
+  "market": {
+    "enable_order_book": true,
+    "active": true,
+    "closed": false,
+    "archived": false,
+    "accepting_orders": true,
+    "accepting_order_timestamp": "2026-12-22T09:00:50Z",
+    "minimum_order_size": 5,
+    "minimum_tick_size": 0.01,
+    "condition_id": "0x01ee2e26ab71d0f05a6482d854cb3baacb000000000000000000000000000000",
+    "question_id": "",
+    "question": "",
+    "description": "",
+    "market_slug": "btc-updown-5m-1798016400",
+    "end_date_iso": "2026-12-23T00:00:00Z",
+    "game_start_time": null,
+    "seconds_delay": 0,
+    "fpmm": "",
+    "maker_base_fee": 1000,
+    "taker_base_fee": 1000,
+    "notifications_enabled": true,
+    "neg_risk": false,
+    "neg_risk_market_id": "",
+    "neg_risk_request_id": "",
+    "icon": "",
+    "image": "",
+    "rewards": {
+      "rates": null,
+      "min_size": 50,
+      "max_spread": 4.5
+    },
+    "is_50_50_outcome": false,
+    "tokens": [
+      {
+        "token_id": "873140972865670707374329151219019729847230412973887763873657949244222341120",
+        "outcome": "Up",
+        "price": 0.495,
+        "winner": false
+      },
+      {
+        "token_id": "873140972865670707374329151219019729847230412973887763873657949244222341121",
+        "outcome": "Down",
+        "price": 0.505,
+        "winner": false
+      }
+    ],
+    "tags": [
+      "Bitcoin",
+      "Crypto Prices",
+      "Recurring",
+      "Up or Down",
+      "Hide From New",
+      "5M",
+      "Crypto"
+    ],
+    "version": "v2"
+  }
+}

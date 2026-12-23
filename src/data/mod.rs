@@ -63,6 +63,7 @@
 //! The default API endpoint is `https://data-api.polymarket.com`.
 
 pub mod client;
+pub mod positions_v2;
 pub mod types;
 
 pub use client::Client;

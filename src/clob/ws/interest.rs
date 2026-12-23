@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU16, Ordering};
 use bitflags::bitflags;
 
 use crate::clob::ws::types::response::WsMessage;
-use crate::clob::ws::types::response::parse_if_interested;
+use crate::clob::ws::types::response::parse_frame;
 
 bitflags! {
     #[repr(transparent)]
@@ -142,7 +142,11 @@ impl InterestTracker {
 
 impl crate::ws::traits::MessageParser<WsMessage> for Arc<InterestTracker> {
     fn parse(&self, bytes: &[u8]) -> crate::Result<Vec<WsMessage>> {
-        parse_if_interested(bytes, &self.get())
+        parse_frame(bytes, &self.get(), true)
+    }
+
+    fn terminate_on_error(&self) -> bool {
+        true
     }
 }
 

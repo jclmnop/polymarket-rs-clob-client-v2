@@ -184,3 +184,46 @@ async fn lagged_subscription_errors_and_ends_instead_of_continuing_with_missing_
     timeout(Duration::from_secs(3), server).await???;
     Ok(())
 }
+
+#[tokio::test]
+async fn session_ends_on_transport_loss_or_malformed_interested_batch() -> anyhow::Result<()> {
+    for malformed in [true, false] {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let (go, ready) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await?;
+            let mut ws = accept_async(socket).await?;
+            ws.next().await.unwrap()?;
+            let good = json!({"event_type":"book","market":format!("0x{}", "01".repeat(32)),"asset_id":"1","timestamp":"1111","asks":[],"bids":[]});
+            ws.send(Message::Text(good.to_string().into())).await?;
+            ready.await?;
+            if malformed {
+                ws.send(Message::Text(
+                    json!([good,{"event_type":"book","seq":"bad"}])
+                        .to_string()
+                        .into(),
+                ))
+                .await?;
+                let _ = ws.next().await;
+            } else {
+                ws.close(None).await?;
+            }
+            anyhow::Ok(())
+        });
+        let client = Client::new(&format!("ws://{address}"), Config::default())?;
+        let mut stream =
+            Box::pin(client.subscribe_market_session(vec![U256::from(1)], false, None)?);
+        let limit = Duration::from_secs(3);
+        assert!(matches!(
+            timeout(limit, stream.next()).await?,
+            Some(Ok(WsMessage::Book(_)))
+        ));
+        go.send(()).unwrap();
+        assert!(matches!(timeout(limit, stream.next()).await?, Some(Err(_))));
+        assert!(stream.next().await.is_none());
+        drop(client);
+        timeout(limit, server).await???;
+    }
+    Ok(())
+}

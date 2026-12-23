@@ -35,6 +35,11 @@ pub trait MessageParser<M: DeserializeOwned>: Send + Sync + 'static {
     /// May return empty vec if messages are filtered out based on interest or other criteria.
     /// Handles both single objects and arrays of messages.
     fn parse(&self, bytes: &[u8]) -> crate::Result<Vec<M>>;
+
+    /// A corrupt subscribed update can invalidate every subsequent state transition.
+    fn terminate_on_error(&self) -> bool {
+        false
+    }
 }
 
 pub trait WithCredentials: Serialize + Sized {

@@ -234,6 +234,50 @@ impl<S: State> Client<S> {
         )
     }
 
+    /// Subscribe for a single transport generation. Use a fresh client for each
+    /// session and discard local state when this stream ends. A reconnect cannot
+    /// silently resume a book on the other side of a missed packet.
+    ///
+    /// # Errors
+    /// Invalid subscriptions fail immediately. Lag, parser exit or a transport
+    /// transition ends the returned stream with an error.
+    pub fn subscribe_market_session(
+        &self,
+        asset_ids: Vec<U256>,
+        custom_features: bool,
+        market_interest: Option<MessageInterest>,
+    ) -> Result<impl Stream<Item = Result<WsMessage>> + use<S>> {
+        let channel = self.inner.get_or_create_channel(ChannelType::Market)?;
+        let connection = channel.connection.clone();
+        let mut state = connection.state_receiver();
+        let generation = connection.generation().max(1);
+        let stream = channel.subscriptions.subscribe_market_with_interest(
+            asset_ids,
+            custom_features,
+            market_interest.unwrap_or(MessageInterest::MARKET),
+        )?;
+        Ok(try_stream! {
+            futures::pin_mut!(stream);
+            loop {
+                let next = tokio::select! {
+                    biased;
+                    changed = state.changed() => {
+                        if changed.is_err() || connection.generation()!=generation && connection.generation()!=0 ||
+                            (connection.generation()!=0 && !state.borrow().is_connected()) {
+                            None
+                        } else { continue; }
+                    }
+                    item = stream.next() => item,
+                };
+                let msg=next.ok_or(WsError::ConnectionClosed)??;
+                if connection.generation()!=generation || !connection.state().is_connected() {
+                    Err(WsError::ConnectionClosed)?;
+                }
+                yield msg;
+            }
+        })
+    }
+
     /// Subscribes to real-time last trade price updates for specified assets.
     ///
     /// Returns a stream of the most recent executed trade price for each asset.

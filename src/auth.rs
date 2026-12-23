@@ -33,12 +33,18 @@ pub type ApiKey = Uuid;
 /// returned when calling [`crate::clob::Client::create_or_derive_api_key`], [`crate::clob::Client::derive_api_key`], or
 /// [`crate::clob::Client::create_api_key`]. They are used by the [`state::Authenticated`] client to
 /// sign the [`Request`] when making calls to the API.
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 pub struct Credentials {
     #[serde(alias = "apiKey")]
     pub(crate) key: ApiKey,
     pub(crate) secret: SecretString,
     pub(crate) passphrase: SecretString,
+}
+
+impl std::fmt::Debug for Credentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Credentials([REDACTED])")
+    }
 }
 
 impl Credentials {

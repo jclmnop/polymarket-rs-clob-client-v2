@@ -469,8 +469,12 @@ pub struct Market {
     pub volume_1yr: Option<Decimal>,
     pub game_start_time: Option<String>,
     pub seconds_delay: Option<i32>,
-    #[serde_as(as = "Option<JsonString>")]
+    #[serde(default, with = "super::assets::legacy_ids")]
     pub clob_token_ids: Option<Vec<U256>>,
+    /// Outcome-indexed decimal strings on the PositionManager ledger.
+    #[serde(default, with = "super::assets::position_ids")]
+    pub position_ids: Option<Vec<U256>>,
+    pub resolution_status: Option<String>,
     pub disqus_thread: Option<String>,
     pub short_outcomes: Option<String>,
     #[serde(rename = "teamAID")]
